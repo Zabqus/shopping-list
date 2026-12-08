@@ -319,6 +319,17 @@ export function clearChecked(listId: number): Item[] {
 	});
 }
 
+/** Usuwa wszystkie produkty z listy (do kupienia i w koszyku). */
+export function clearList(listId: number): Item[] {
+	return transaction(() => {
+		const removed = (
+			getDb().prepare('SELECT * FROM items WHERE list_id = ?').all(listId) as Row[]
+		).map(toItem);
+		getDb().prepare('DELETE FROM items WHERE list_id = ?').run(listId);
+		return removed;
+	});
+}
+
 /** Przywraca usunięte produkty (przycisk „Cofnij”) — z tymi samymi id. */
 export function restoreItems(listId: number, items: Item[]): Item[] {
 	return transaction(() => {

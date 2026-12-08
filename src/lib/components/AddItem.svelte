@@ -9,11 +9,13 @@
 	let {
 		listId,
 		categories,
-		onadd
+		onadd,
+		onnotice
 	}: {
 		listId: number;
 		categories: Category[];
 		onadd: (text: string) => void | Promise<void>;
+		onnotice?: (message: string, kind?: 'info' | 'error') => void;
 	} = $props();
 
 	let input: HTMLInputElement;
@@ -22,7 +24,6 @@
 	let frequent = $state<Suggestion[]>([]);
 	let focused = $state(false);
 	let keyboard = $state(0);
-	let voiceSupported = $state(false);
 	let listening = $state(false);
 	let recognition: SpeechRecognition | null = null;
 
@@ -31,19 +32,21 @@
 	const showSuggestions = $derived(focused && suggestions.length > 0);
 	const showBuyAgain = $derived(focused && !parsed.name.trim() && frequent.length > 0);
 
-	onMount(() => {
-		const SpeechRecognitionCtor =
-			window.SpeechRecognition ?? window.webkitSpeechRecognition ?? null;
-		voiceSupported = SpeechRecognitionCtor !== null && window.isSecureContext;
-		if (!SpeechRecognitionCtor) return;
+	function getSpeechRecognition(): (new () => SpeechRecognition) | null {
+		return window.SpeechRecognition ?? window.webkitSpeechRecognition ?? null;
+	}
 
-		const rec = new SpeechRecognitionCtor();
+	onMount(() => {
+		const Ctor = getSpeechRecognition();
+		if (!Ctor) return;
+
+		const rec = new Ctor();
 		rec.lang = 'pl-PL';
 		rec.interimResults = false;
 		rec.maxAlternatives = 1;
 		rec.continuous = false;
 
-		rec.onresult = (event) => {
+		rec.onresult = (event: SpeechRecognitionEvent) => {
 			const transcript = event.results[0]?.[0]?.transcript?.trim() ?? '';
 			if (!transcript) return;
 			const items = parseItems(transcript);
@@ -51,10 +54,26 @@
 			navigator.vibrate?.(items.length > 1 ? [12, 40, 12] : 12);
 			text = '';
 			suggestions = [];
+			onnotice?.(
+				items.length === 1
+					? `Dodano „${items[0].name}”`
+					: `Dodano ${items.length} produkty głosem`
+			);
 		};
 
-		rec.onerror = () => {
+		rec.onerror = (event: SpeechRecognitionErrorEvent) => {
 			listening = false;
+			const err = event.error;
+			if (err === 'aborted' || err === 'no-speech') return;
+			if (err === 'not-allowed') {
+				onnotice?.('Brak zgody na mikrofon — włącz ją w ustawieniach przeglądarki', 'error');
+			} else if (err === 'network') {
+				onnotice?.('Rozpoznawanie mowy wymaga internetu', 'error');
+			} else if (err === 'service-not-allowed') {
+				onnotice?.('Rozpoznawanie mowy jest wyłączone na tym urządzeniu', 'error');
+			} else {
+				onnotice?.('Nie udało się rozpoznać mowy', 'error');
+			}
 		};
 
 		rec.onend = () => {
@@ -69,7 +88,7 @@
 			try {
 				rec.abort();
 			} catch {
-				// ignorujemy — sesja mogła już być zamknięta
+				// sesja mogła już być zamknięta
 			}
 		};
 	});
@@ -150,18 +169,62 @@
 	}
 
 	function toggleVoice() {
-		if (!recognition) return;
-		if (listening) {
+		if (listening && recognition) {
 			recognition.stop();
 			listening = false;
 			return;
 		}
+
+		if (!window.isSecureContext) {
+			onnotice?.(
+				'Dodawanie głosem wymaga HTTPS (np. tailscale serve). Na iPhonie możesz też użyć mikrofonu na klawiaturze.',
+				'error'
+			);
+			input.focus();
+			return;
+		}
+
+		const Ctor = getSpeechRecognition();
+		if (!Ctor) {
+			onnotice?.(
+				'Ta przeglądarka nie ma rozpoznawania mowy. Na iPhonie: tapnij pole i użyj mikrofonu na klawiaturze.',
+				'error'
+			);
+			input.focus();
+			return;
+		}
+
+		// Lazy init, gdy onMount nie złapał Ctor (rzadkie), albo recognition już jest.
+		if (!recognition) {
+			const rec = new Ctor();
+			rec.lang = 'pl-PL';
+			rec.interimResults = false;
+			rec.maxAlternatives = 1;
+			rec.continuous = false;
+			rec.onresult = (event: SpeechRecognitionEvent) => {
+				const transcript = event.results[0]?.[0]?.transcript?.trim() ?? '';
+				if (!transcript) return;
+				const items = parseItems(transcript);
+				for (const item of items) void onadd(formatParsedItem(item));
+				text = '';
+				suggestions = [];
+			};
+			rec.onerror = () => {
+				listening = false;
+			};
+			rec.onend = () => {
+				listening = false;
+			};
+			recognition = rec;
+		}
+
 		try {
 			listening = true;
 			recognition.start();
 			navigator.vibrate?.(10);
 		} catch {
 			listening = false;
+			onnotice?.('Nie udało się uruchomić mikrofonu', 'error');
 		}
 	}
 </script>
@@ -215,22 +278,20 @@
 			submit(text);
 		}}
 	>
-		{#if voiceSupported}
-			<button
-				type="button"
-				class="mic"
-				class:listening
-				aria-pressed={listening}
-				aria-label={listening ? 'Zatrzymaj nagrywanie' : 'Dodaj głosem'}
-				title={listening ? 'Słucham… tapnij, by zakończyć' : 'Dodaj głosem'}
-				onclick={toggleVoice}
-			>
-				<svg viewBox="0 0 24 24" aria-hidden="true">
-					<path d="M12 3a3 3 0 0 1 3 3v5a3 3 0 0 1-6 0V6a3 3 0 0 1 3-3z" />
-					<path d="M19 11a7 7 0 0 1-14 0M12 18v3" />
-				</svg>
-			</button>
-		{/if}
+		<button
+			type="button"
+			class="mic"
+			class:listening
+			aria-pressed={listening}
+			aria-label={listening ? 'Zatrzymaj nagrywanie' : 'Dodaj głosem'}
+			title={listening ? 'Słucham… tapnij, by zakończyć' : 'Dodaj głosem'}
+			onclick={toggleVoice}
+		>
+			<svg viewBox="0 0 24 24" aria-hidden="true">
+				<path d="M12 3a3 3 0 0 1 3 3v5a3 3 0 0 1-6 0V6a3 3 0 0 1 3-3z" />
+				<path d="M19 11a7 7 0 0 1-14 0M12 18v3" />
+			</svg>
+		</button>
 		<input
 			bind:this={input}
 			bind:value={text}
@@ -319,7 +380,7 @@
 
 	.mic {
 		background: var(--chip);
-		color: var(--text-muted);
+		color: var(--text);
 	}
 
 	.mic.listening {
@@ -361,7 +422,6 @@
 		}
 	}
 
-	/* Podpowiedzi nad polem, najlepsza najbliżej kciuka */
 	.suggestions {
 		display: flex;
 		flex-direction: column-reverse;
@@ -412,7 +472,6 @@
 		color: var(--text-muted);
 	}
 
-	/* „Kup znowu” — poziome chipy nad klawiaturą */
 	.buy-again {
 		padding: 0 0 0.55rem;
 	}

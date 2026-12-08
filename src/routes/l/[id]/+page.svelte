@@ -144,10 +144,40 @@
 		}
 	}
 
+	/** Listeners na window — przy flip/reorder DOM nie gubi pointermove/up. */
+	function trackPointer(
+		pointerId: number,
+		handlers: {
+			onmove: (e: PointerEvent) => void;
+			onup: (e: PointerEvent) => void;
+		}
+	) {
+		const onmove = (e: PointerEvent) => {
+			if (e.pointerId !== pointerId) return;
+			handlers.onmove(e);
+		};
+		const onup = (e: PointerEvent) => {
+			if (e.pointerId !== pointerId) return;
+			window.removeEventListener('pointermove', onmove);
+			window.removeEventListener('pointerup', onup);
+			window.removeEventListener('pointercancel', onup);
+			handlers.onup(e);
+		};
+		window.addEventListener('pointermove', onmove);
+		window.addEventListener('pointerup', onup);
+		window.addEventListener('pointercancel', onup);
+		return () => {
+			window.removeEventListener('pointermove', onmove);
+			window.removeEventListener('pointerup', onup);
+			window.removeEventListener('pointercancel', onup);
+		};
+	}
+
 	function onCatPointerDown(e: PointerEvent, categoryId: number) {
-		if (categoryId < 0) return;
+		if (categoryId < 0 || draggingItem !== null) return;
 		if (e.pointerType === 'mouse' && e.button !== 0) return;
-		const el = e.currentTarget as HTMLElement;
+		if (movableIds().length < 2) return;
+
 		dragPointer = e.pointerId;
 		dragStartY = e.clientY;
 		stepAnchorY = e.clientY;
@@ -155,6 +185,26 @@
 		dragDirty = false;
 		dragFrom = movableIds().indexOf(categoryId);
 		clearTimeout(dragTimer);
+
+		trackPointer(e.pointerId, {
+			onmove: (ev) => {
+				if (dragMode === 'idle' || dragMode === 'scroll') return;
+				const dy = ev.clientY - dragStartY;
+				if (dragMode === 'pending') {
+					if (Math.abs(dy) > 12) {
+						clearTimeout(dragTimer);
+						dragMode = 'scroll';
+					}
+					return;
+				}
+				if (dragMode === 'drag') trySwapByDelta(ev.clientY);
+			},
+			onup: () => {
+				clearTimeout(dragTimer);
+				void finishCatDrag();
+			}
+		});
+
 		dragTimer = setTimeout(() => {
 			if (dragMode !== 'pending') return;
 			dragMode = 'drag';
@@ -162,28 +212,10 @@
 			visibleOrder = movableIds();
 			stepAnchorY = dragStartY;
 			navigator.vibrate?.(12);
-			el.setPointerCapture(e.pointerId);
-		}, 420);
+		}, 320);
 	}
 
-	function onCatPointerMove(e: PointerEvent) {
-		if (e.pointerId !== dragPointer || dragMode === 'idle' || dragMode === 'scroll') return;
-		const dy = e.clientY - dragStartY;
-
-		if (dragMode === 'pending') {
-			if (Math.abs(dy) > 12) {
-				clearTimeout(dragTimer);
-				dragMode = 'scroll';
-			}
-			return;
-		}
-
-		if (dragMode === 'drag') trySwapByDelta(e.clientY);
-	}
-
-	async function onCatPointerUp(e: PointerEvent) {
-		if (e.pointerId !== dragPointer) return;
-		clearTimeout(dragTimer);
+	async function finishCatDrag() {
 		const wasDrag = dragMode === 'drag';
 		const dirty = dragDirty;
 		const order = visibleOrder;
@@ -215,26 +247,13 @@
 		}
 	}
 
-	function onCatPointerCancel(e: PointerEvent) {
-		if (e.pointerId !== dragPointer) return;
-		clearTimeout(dragTimer);
-		dragMode = 'idle';
-		dragPointer = -1;
-		draggingCat = null;
-		dragDirty = false;
-		visibleOrder = null;
-	}
-
 	// ───────────── Przeciąganie produktów w kategorii ─────────────
 
-	type ItemDragMode = 'idle' | 'drag';
-	let itemDragMode: ItemDragMode = 'idle';
-	let itemDragPointer = -1;
 	let itemDragFrom = -1;
 	let itemStepAnchorY = 0;
 	let itemDragDirty = false;
 	let itemDragCategory = -1;
-	const ITEM_SWAP_STEP = 48;
+	const ITEM_SWAP_STEP = 44;
 
 	function itemIdsInCategory(categoryId: number) {
 		return groups.find((g) => g.category.id === categoryId)?.items.map((i) => i.id) ?? [];
@@ -246,9 +265,10 @@
 		const ids = [...itemOrder.ids];
 		const [id] = ids.splice(from, 1);
 		ids.splice(to, 0, id);
-		itemOrder = { ...itemOrder, ids };
+		itemOrder = { categoryId: itemOrder.categoryId, ids };
 		itemDragFrom = to;
 		itemDragDirty = true;
+		draggingItem = id;
 		navigator.vibrate?.(8);
 	}
 
@@ -271,35 +291,32 @@
 	}
 
 	function onItemPointerDown(e: PointerEvent, categoryId: number, itemId: number) {
-		if (draggingCat !== null) return;
+		if (draggingCat !== null || dragMode === 'drag' || dragMode === 'pending') return;
 		if (e.pointerType === 'mouse' && e.button !== 0) return;
+		const ids = itemIdsInCategory(categoryId);
+		if (ids.length < 2) return;
+
 		e.preventDefault();
 		e.stopPropagation();
-		const el = e.currentTarget as HTMLElement;
-		itemDragPointer = e.pointerId;
+
 		itemStepAnchorY = e.clientY;
-		itemDragMode = 'drag';
 		itemDragDirty = false;
 		itemDragCategory = categoryId;
-		itemDragFrom = itemIdsInCategory(categoryId).indexOf(itemId);
+		itemDragFrom = ids.indexOf(itemId);
 		draggingItem = itemId;
-		itemOrder = { categoryId, ids: itemIdsInCategory(categoryId) };
+		itemOrder = { categoryId, ids: [...ids] };
 		navigator.vibrate?.(12);
-		el.setPointerCapture(e.pointerId);
+
+		trackPointer(e.pointerId, {
+			onmove: (ev) => trySwapItemByDelta(ev.clientY),
+			onup: () => void finishItemDrag()
+		});
 	}
 
-	function onItemPointerMove(e: PointerEvent) {
-		if (e.pointerId !== itemDragPointer || itemDragMode !== 'drag') return;
-		trySwapItemByDelta(e.clientY);
-	}
-
-	async function onItemPointerUp(e: PointerEvent) {
-		if (e.pointerId !== itemDragPointer) return;
+	async function finishItemDrag() {
 		const dirty = itemDragDirty;
 		const order = itemOrder;
 		const categoryId = itemDragCategory;
-		itemDragMode = 'idle';
-		itemDragPointer = -1;
 		draggingItem = null;
 		itemDragDirty = false;
 
@@ -318,15 +335,6 @@
 			itemOrder = null;
 			fail(err);
 		}
-	}
-
-	function onItemPointerCancel(e: PointerEvent) {
-		if (e.pointerId !== itemDragPointer) return;
-		itemDragMode = 'idle';
-		itemDragPointer = -1;
-		draggingItem = null;
-		itemDragDirty = false;
-		itemOrder = null;
 	}
 
 	const checked = $derived(
@@ -500,6 +508,28 @@
 		}
 	}
 
+	async function clearEntireList() {
+		if (total === 0) return;
+		if (!confirm(`Wyczyścić całą listę „${list.name}”? (${total} ${plural(total, 'produkt', 'produkty', 'produktów')})`)) {
+			return;
+		}
+		const listId = list.id;
+		const snapshot = [...items];
+		items = [];
+		try {
+			const removed = await api.clearList(listId);
+			if (removed.length === 0) return;
+			showToast({
+				message: `Wyczyszczono listę (${removed.length})`,
+				actionLabel: 'Cofnij',
+				onaction: () => restore(removed, listId)
+			});
+		} catch (err) {
+			items = snapshot;
+			fail(err);
+		}
+	}
+
 	function plural(n: number, one: string, few: string, many: string) {
 		if (n === 1) return one;
 		const mod10 = n % 10;
@@ -626,8 +656,11 @@
 	{#if total > 0}
 		<div class="progress" class:complete={allDone}>
 			<div class="progress-text">
-				<span><b>{done}</b> z {total} w koszyku</span>
-				{#if allDone}<span class="hooray">Wszystko kupione 🎉</span>{/if}
+				<span>
+					<b>{done}</b> z {total} w koszyku
+					{#if allDone}<span class="hooray"> · Wszystko kupione 🎉</span>{/if}
+				</span>
+				<button type="button" class="clear-all" onclick={clearEntireList}>Wyczyść listę</button>
 			</div>
 			<div
 				class="track"
@@ -699,9 +732,6 @@
 								? `Przeciągnij kategorię ${group.category.name}`
 								: group.category.name}
 							onpointerdown={(e) => onCatPointerDown(e, group.category.id)}
-							onpointermove={onCatPointerMove}
-							onpointerup={onCatPointerUp}
-							onpointercancel={onCatPointerCancel}
 						>
 							{#if group.category.id > 0}
 								<span class="grip" aria-hidden="true">
@@ -726,9 +756,6 @@
 									class="item-grip"
 									aria-label="Przeciągnij {item.name}"
 									onpointerdown={(e) => onItemPointerDown(e, group.category.id, item.id)}
-									onpointermove={onItemPointerMove}
-									onpointerup={onItemPointerUp}
-									onpointercancel={onItemPointerCancel}
 								>
 									<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 7h8M8 12h8M8 17h8" /></svg>
 								</button>
@@ -773,7 +800,12 @@
 	{/key}
 </div>
 
-<AddItem listId={list.id} categories={categories} onadd={addItem} />
+<AddItem
+	listId={list.id}
+	categories={categories}
+	onadd={addItem}
+	onnotice={(message, kind) => showToast({ message, kind })}
+/>
 
 <ListsSheet
 	bind:open={listsOpen}
@@ -903,6 +935,18 @@
 	.hooray {
 		font-weight: 700;
 		color: var(--accent);
+	}
+
+	.clear-all {
+		flex: none;
+		border: 0;
+		background: none;
+		padding: 0.15rem 0;
+		color: var(--danger);
+		font: inherit;
+		font-size: 0.88rem;
+		font-weight: 700;
+		cursor: pointer;
 	}
 
 	.track {
@@ -1107,19 +1151,22 @@
 		flex: none;
 		display: grid;
 		place-items: center;
-		width: 36px;
+		align-self: stretch;
+		width: 40px;
 		border: 0;
-		background: none;
+		border-right: 1px solid var(--border);
+		background: var(--chip);
 		color: var(--text-muted);
-		opacity: 0.5;
 		cursor: grab;
 		touch-action: none;
+		-webkit-user-select: none;
+		user-select: none;
 	}
 
 	.item-grip:active {
 		cursor: grabbing;
-		opacity: 0.85;
-		background: var(--chip);
+		color: var(--text);
+		background: var(--surface-pressed);
 	}
 
 	.item-grip svg {

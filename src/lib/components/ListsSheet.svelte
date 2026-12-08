@@ -8,7 +8,8 @@
 		currentId,
 		onselect,
 		oncreate,
-		onedit
+		onedit,
+		ondata
 	}: {
 		open?: boolean;
 		lists: ShoppingList[];
@@ -16,6 +17,7 @@
 		onselect: (list: ShoppingList) => void;
 		oncreate: () => void;
 		onedit: (list: ShoppingList) => void;
+		ondata: () => void;
 	} = $props();
 
 	const count = (n: number | undefined) =>
@@ -45,6 +47,17 @@
 
 	<button type="button" class="new" onclick={oncreate}>
 		<span aria-hidden="true">＋</span> Nowa lista
+	</button>
+
+	<button
+		type="button"
+		class="data"
+		onclick={() => {
+			open = false;
+			ondata();
+		}}
+	>
+		Dane i historia
 	</button>
 </BottomSheet>
 
@@ -149,6 +162,16 @@
 		border: 2px dashed var(--border-strong);
 		border-radius: 16px;
 		font-weight: 700;
+		color: var(--text-muted);
+	}
+
+	.data {
+		width: 100%;
+		height: 48px;
+		margin-top: 0.55rem;
+		border-radius: 14px;
+		background: var(--chip);
+		font-weight: 650;
 		color: var(--text-muted);
 	}
 </style>

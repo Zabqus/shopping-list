@@ -1,4 +1,13 @@
-import type { Category, Item, ItemPatch, ShoppingList, Suggestion } from '#lib/types.js';
+import type {
+	Category,
+	DataExport,
+	Item,
+	ItemPatch,
+	Purchase,
+	PurchaseStat,
+	ShoppingList,
+	Suggestion
+} from '#lib/types.js';
 
 /**
  * Id tej karty przeglądarki — wysyłany w X-Client-Id, wraca w zdarzeniach SSE,
@@ -74,5 +83,10 @@ export const api = {
 
 	/** Kolejność produktów w kategorii: categoryId = null → „Bez kategorii”. */
 	reorderItems: (listId: number, categoryId: number | null, ids: number[]) =>
-		request<Item[]>('PUT', `/api/lists/${listId}/items`, { category_id: categoryId, ids })
+		request<Item[]>('PUT', `/api/lists/${listId}/items`, { category_id: categoryId, ids }),
+
+	exportData: () => request<DataExport>('GET', '/api/export'),
+	importData: (data: DataExport) =>
+		request<{ lists: number; items: number; purchases: number }>('POST', '/api/import', data),
+	history: () => request<{ purchases: Purchase[]; stats: PurchaseStat[] }>('GET', '/api/history')
 };

@@ -26,6 +26,7 @@
 	import EditItemSheet from '#lib/components/EditItemSheet.svelte';
 	import ItemRow from '#lib/components/ItemRow.svelte';
 	import ListDialog from '#lib/components/ListDialog.svelte';
+	import DataSheet from '#lib/components/DataSheet.svelte';
 	import ListsSheet from '#lib/components/ListsSheet.svelte';
 	import ShareButton from '#lib/components/ShareButton.svelte';
 	import TemplatesButton from '#lib/components/TemplatesButton.svelte';
@@ -542,6 +543,7 @@
 	// ───────────── Listy ─────────────
 
 	let listsOpen = $state(false);
+	let dataOpen = $state(false);
 	let listDialog: ListDialog;
 
 	async function saveList({ id, name, icon }: { id: number | null; name: string; icon: string }) {
@@ -823,6 +825,14 @@
 		listsOpen = false;
 		listDialog.show(l, data.lists.length > 1);
 	}}
+	ondata={() => {
+		dataOpen = true;
+	}}
+/>
+<DataSheet
+	bind:open={dataOpen}
+	onimported={() => goto('/', { replaceState: true, invalidateAll: true })}
+	onnotice={(message, kind) => showToast({ message, kind })}
 />
 <ListDialog bind:this={listDialog} onsave={saveList} ondelete={deleteList} />
 <EditItemSheet

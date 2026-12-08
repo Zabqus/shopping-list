@@ -1,5 +1,15 @@
 import type { SQLInputValue } from 'node:sqlite';
-import type { Category, Item, ItemPatch, ShoppingList, Suggestion } from '#lib/types.js';
+import type {
+	Category,
+	DataExport,
+	Item,
+	ItemPatch,
+	Product,
+	Purchase,
+	PurchaseStat,
+	ShoppingList,
+	Suggestion
+} from '#lib/types.js';
 import { parseItem } from '#lib/parse.js';
 import { guessCategoryName } from '../categories.js';
 import { getDb } from './index.js';
@@ -20,6 +30,50 @@ const toItem = (row: Row): Item => ({
 	created_at: row.created_at as string,
 	updated_at: row.updated_at as string
 });
+
+const toPurchase = (row: Row): Purchase => ({
+	id: row.id as number,
+	list_id: (row.list_id as number | null) ?? null,
+	name: row.name as string,
+	quantity: (row.quantity as number | null) ?? null,
+	unit: (row.unit as string | null) ?? null,
+	category_id: (row.category_id as number | null) ?? null,
+	purchased_at: row.purchased_at as string
+});
+
+/** Zapisuje zakupy dla odhaczonych produktów (wywołane przy czyszczeniu koszyka). */
+function recordPurchases(items: Item[]): void {
+	const stmt = getDb().prepare(
+		`INSERT INTO purchases (list_id, name, quantity, unit, category_id, purchased_at)
+		 VALUES (?, ?, ?, ?, ?, ?)`
+	);
+	for (const item of items) {
+		if (!item.checked) continue;
+		stmt.run(
+			item.list_id,
+			item.name,
+			item.quantity,
+			item.unit,
+			item.category_id,
+			item.checked_at ?? new Date().toISOString()
+		);
+	}
+}
+
+/** Cofa ostatni zakup po „Cofnij” przywracającym odhaczone produkty. */
+function undoPurchases(items: Item[]): void {
+	const find = getDb().prepare(
+		`SELECT id FROM purchases
+		 WHERE list_id = ? AND name = ? COLLATE NOCASE
+		 ORDER BY purchased_at DESC, id DESC LIMIT 1`
+	);
+	const del = getDb().prepare('DELETE FROM purchases WHERE id = ?');
+	for (const item of items) {
+		if (!item.checked) continue;
+		const row = find.get(item.list_id, item.name) as { id: number } | undefined;
+		if (row) del.run(row.id);
+	}
+}
 
 function transaction<T>(fn: () => T): T {
 	const db = getDb();
@@ -314,6 +368,7 @@ export function clearChecked(listId: number): Item[] {
 		const removed = (
 			getDb().prepare('SELECT * FROM items WHERE list_id = ? AND checked = 1').all(listId) as Row[]
 		).map(toItem);
+		recordPurchases(removed);
 		getDb().prepare('DELETE FROM items WHERE list_id = ? AND checked = 1').run(listId);
 		return removed;
 	});
@@ -325,6 +380,7 @@ export function clearList(listId: number): Item[] {
 		const removed = (
 			getDb().prepare('SELECT * FROM items WHERE list_id = ?').all(listId) as Row[]
 		).map(toItem);
+		recordPurchases(removed);
 		getDb().prepare('DELETE FROM items WHERE list_id = ?').run(listId);
 		return removed;
 	});
@@ -333,6 +389,7 @@ export function clearList(listId: number): Item[] {
 /** Przywraca usunięte produkty (przycisk „Cofnij”) — z tymi samymi id. */
 export function restoreItems(listId: number, items: Item[]): Item[] {
 	return transaction(() => {
+		undoPurchases(items);
 		const insert = getDb().prepare(
 			`INSERT OR REPLACE INTO items
 				(id, list_id, name, quantity, unit, note, category_id, checked, checked_at, position, created_at, updated_at)
@@ -355,4 +412,268 @@ export function restoreItems(listId: number, items: Item[]): Item[] {
 		}
 		return items.map((item) => getItem(item.id)!).filter(Boolean);
 	});
+}
+
+// ───────────────────────── Historia zakupów ─────────────────────────
+
+export function getPurchases(limit = 80): Purchase[] {
+	return (
+		getDb()
+			.prepare('SELECT * FROM purchases ORDER BY purchased_at DESC, id DESC LIMIT ?')
+			.all(limit) as Row[]
+	).map(toPurchase);
+}
+
+export function getPurchaseStats(limit = 30): PurchaseStat[] {
+	const summaries = getDb()
+		.prepare(
+			`SELECT name, COUNT(*) AS buy_count, MAX(purchased_at) AS last_purchased_at
+			 FROM purchases
+			 GROUP BY name COLLATE NOCASE
+			 ORDER BY buy_count DESC, last_purchased_at DESC
+			 LIMIT ?`
+		)
+		.all(limit) as { name: string; buy_count: number; last_purchased_at: string }[];
+
+	const datesStmt = getDb().prepare(
+		`SELECT purchased_at FROM purchases
+		 WHERE name = ? COLLATE NOCASE
+		 ORDER BY purchased_at ASC`
+	);
+
+	return summaries.map((row) => {
+		let avg_days: number | null = null;
+		if (row.buy_count >= 2) {
+			const dates = (datesStmt.all(row.name) as { purchased_at: string }[]).map((r) =>
+				Date.parse(r.purchased_at.includes('T') ? r.purchased_at : r.purchased_at.replace(' ', 'T') + 'Z')
+			);
+			const gaps: number[] = [];
+			for (let i = 1; i < dates.length; i++) {
+				const a = dates[i - 1]!;
+				const b = dates[i]!;
+				if (Number.isFinite(a) && Number.isFinite(b) && b > a) {
+					gaps.push((b - a) / 86_400_000);
+				}
+			}
+			if (gaps.length > 0) {
+				avg_days = Math.round((gaps.reduce((s, n) => s + n, 0) / gaps.length) * 10) / 10;
+			}
+		}
+		return {
+			name: row.name,
+			buy_count: row.buy_count,
+			last_purchased_at: row.last_purchased_at,
+			avg_days
+		};
+	});
+}
+
+// ───────────────────────── Eksport / import ─────────────────────────
+
+export function exportAll(): DataExport {
+	const db = getDb();
+	const lists = db.prepare('SELECT * FROM lists ORDER BY position, id').all() as unknown as ShoppingList[];
+	const categories = getCategories();
+	const items = (db.prepare('SELECT * FROM items ORDER BY list_id, position, id').all() as Row[]).map(toItem);
+	const products = db
+		.prepare('SELECT name, category_id, use_count, last_used_at FROM products ORDER BY name COLLATE NOCASE')
+		.all() as unknown as Product[];
+	const purchases = (db.prepare('SELECT * FROM purchases ORDER BY purchased_at, id').all() as Row[]).map(
+		toPurchase
+	);
+
+	return {
+		version: 1,
+		exported_at: new Date().toISOString(),
+		lists,
+		categories,
+		items,
+		products,
+		purchases
+	};
+}
+
+function asArray(value: unknown, field: string): unknown[] {
+	if (!Array.isArray(value)) throw new Error(`Pole „${field}” musi być tablicą`);
+	return value;
+}
+
+function asObject(value: unknown, field: string): Record<string, unknown> {
+	if (!value || typeof value !== 'object' || Array.isArray(value)) {
+		throw new Error(`Pole „${field}” musi być obiektem`);
+	}
+	return value as Record<string, unknown>;
+}
+
+function optNumber(value: unknown): number | null {
+	if (value === null || value === undefined) return null;
+	if (typeof value !== 'number' || !Number.isFinite(value)) throw new Error('Oczekiwano liczby lub null');
+	return value;
+}
+
+function optInt(value: unknown): number | null {
+	const n = optNumber(value);
+	if (n === null) return null;
+	if (!Number.isInteger(n)) throw new Error('Oczekiwano liczby całkowitej lub null');
+	return n;
+}
+
+function reqInt(value: unknown, field: string): number {
+	const n = optInt(value);
+	if (n === null) throw new Error(`Pole „${field}” jest wymagane`);
+	return n;
+}
+
+function reqText(value: unknown, field: string): string {
+	if (typeof value !== 'string' || !value.trim()) throw new Error(`Pole „${field}” jest wymagane`);
+	return value.trim();
+}
+
+function optText(value: unknown): string | null {
+	if (value === null || value === undefined || value === '') return null;
+	if (typeof value !== 'string') throw new Error('Oczekiwano tekstu lub null');
+	return value;
+}
+
+/**
+ * Zastępuje wszystkie dane użytkownika zawartością eksportu (w transakcji).
+ * Nie rusza schema_migrations.
+ */
+export function importAll(raw: unknown): { lists: number; items: number; purchases: number } {
+	const data = asObject(raw, 'root');
+	if (data.version !== 1) throw new Error('Nieobsługiwana wersja eksportu (oczekiwano 1)');
+
+	const lists = asArray(data.lists, 'lists').map((row, i) => {
+		const o = asObject(row, `lists[${i}]`);
+		return {
+			id: reqInt(o.id, 'id'),
+			name: reqText(o.name, 'name').slice(0, 60),
+			icon: optText(o.icon)?.slice(0, 16) ?? null,
+			position: reqInt(o.position, 'position'),
+			created_at: optText(o.created_at) ?? new Date().toISOString()
+		};
+	});
+	const categories = asArray(data.categories, 'categories').map((row, i) => {
+		const o = asObject(row, `categories[${i}]`);
+		return {
+			id: reqInt(o.id, 'id'),
+			name: reqText(o.name, 'name').slice(0, 60),
+			icon: optText(o.icon)?.slice(0, 16) ?? null,
+			position: reqInt(o.position, 'position')
+		};
+	});
+	const items = asArray(data.items, 'items').map((row, i) => {
+		const o = asObject(row, `items[${i}]`);
+		return {
+			id: reqInt(o.id, 'id'),
+			list_id: reqInt(o.list_id, 'list_id'),
+			name: reqText(o.name, 'name').slice(0, 200),
+			quantity: optNumber(o.quantity),
+			unit: optText(o.unit)?.slice(0, 20) ?? null,
+			note: optText(o.note)?.slice(0, 500) ?? null,
+			category_id: optInt(o.category_id),
+			checked: Boolean(o.checked),
+			checked_at: optText(o.checked_at),
+			position: reqInt(o.position, 'position'),
+			created_at: optText(o.created_at) ?? new Date().toISOString(),
+			updated_at: optText(o.updated_at) ?? new Date().toISOString()
+		};
+	});
+	const products = asArray(data.products, 'products').map((row, i) => {
+		const o = asObject(row, `products[${i}]`);
+		return {
+			name: reqText(o.name, 'name').slice(0, 200),
+			category_id: optInt(o.category_id),
+			use_count: Math.max(0, reqInt(o.use_count ?? 0, 'use_count')),
+			last_used_at: optText(o.last_used_at) ?? new Date().toISOString()
+		};
+	});
+	const purchases = asArray(data.purchases ?? [], 'purchases').map((row, i) => {
+		const o = asObject(row, `purchases[${i}]`);
+		return {
+			id: optInt(o.id),
+			list_id: optInt(o.list_id),
+			name: reqText(o.name, 'name').slice(0, 200),
+			quantity: optNumber(o.quantity),
+			unit: optText(o.unit)?.slice(0, 20) ?? null,
+			category_id: optInt(o.category_id),
+			purchased_at: reqText(o.purchased_at, 'purchased_at')
+		};
+	});
+
+	if (lists.length === 0) throw new Error('Eksport musi zawierać przynajmniej jedną listę');
+	if (categories.length === 0) throw new Error('Eksport musi zawierać kategorie');
+
+	// foreign_keys nie da się przełączać w środku transakcji — wyłączamy przed BEGIN.
+	const db = getDb();
+	db.exec('PRAGMA foreign_keys = OFF');
+	db.exec('BEGIN');
+	try {
+		db.exec('DELETE FROM purchases');
+		db.exec('DELETE FROM items');
+		db.exec('DELETE FROM products');
+		db.exec('DELETE FROM lists');
+		db.exec('DELETE FROM categories');
+
+		const insCat = db.prepare('INSERT INTO categories (id, name, icon, position) VALUES (?, ?, ?, ?)');
+		for (const c of categories) insCat.run(c.id, c.name, c.icon, c.position);
+
+		const insList = db.prepare(
+			'INSERT INTO lists (id, name, icon, position, created_at) VALUES (?, ?, ?, ?, ?)'
+		);
+		for (const l of lists) insList.run(l.id, l.name, l.icon, l.position, l.created_at);
+
+		const insProd = db.prepare(
+			'INSERT INTO products (name, category_id, use_count, last_used_at) VALUES (?, ?, ?, ?)'
+		);
+		for (const p of products) insProd.run(p.name, p.category_id, p.use_count, p.last_used_at);
+
+		const insItem = db.prepare(
+			`INSERT INTO items
+				(id, list_id, name, quantity, unit, note, category_id, checked, checked_at, position, created_at, updated_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+		);
+		for (const item of items) {
+			insItem.run(
+				item.id,
+				item.list_id,
+				item.name,
+				item.quantity,
+				item.unit,
+				item.note,
+				item.category_id,
+				item.checked ? 1 : 0,
+				item.checked_at,
+				item.position,
+				item.created_at,
+				item.updated_at
+			);
+		}
+
+		const insPurchase = db.prepare(
+			`INSERT INTO purchases (id, list_id, name, quantity, unit, category_id, purchased_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?)`
+		);
+		for (const p of purchases) {
+			insPurchase.run(p.id, p.list_id, p.name, p.quantity, p.unit, p.category_id, p.purchased_at);
+		}
+
+		// Przywróć sekwencje AUTOINCREMENT po ręcznym wstawianiu id.
+		for (const table of ['lists', 'categories', 'items', 'purchases'] as const) {
+			const max = (db.prepare(`SELECT COALESCE(MAX(id), 0) AS m FROM ${table}`).get() as { m: number })
+				.m;
+			db.prepare('DELETE FROM sqlite_sequence WHERE name = ?').run(table);
+			if (max > 0) {
+				db.prepare('INSERT INTO sqlite_sequence (name, seq) VALUES (?, ?)').run(table, max);
+			}
+		}
+
+		db.exec('COMMIT');
+		return { lists: lists.length, items: items.length, purchases: purchases.length };
+	} catch (err) {
+		db.exec('ROLLBACK');
+		throw err;
+	} finally {
+		db.exec('PRAGMA foreign_keys = ON');
+	}
 }

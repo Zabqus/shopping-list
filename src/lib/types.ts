@@ -60,6 +60,37 @@ export interface Suggestion {
 	use_count: number;
 }
 
+/** Wpis w historii zakupów (po „Wyczyść” koszyka). */
+export interface Purchase {
+	id: number;
+	list_id: number | null;
+	name: string;
+	quantity: number | null;
+	unit: string | null;
+	category_id: number | null;
+	purchased_at: string;
+}
+
+/** Statystyka częstotliwości zakupów jednego produktu. */
+export interface PurchaseStat {
+	name: string;
+	buy_count: number;
+	last_purchased_at: string;
+	/** Średni odstęp między zakupami w dniach; null gdy mniej niż 2 zakupy. */
+	avg_days: number | null;
+}
+
+/** Pełny zrzut danych do eksportu / importu JSON. */
+export interface DataExport {
+	version: 1;
+	exported_at: string;
+	lists: ShoppingList[];
+	categories: Category[];
+	items: Item[];
+	products: Product[];
+	purchases: Purchase[];
+}
+
 /**
  * Zdarzenie live sync. `source` to identyfikator klienta, który wywołał zmianę
  * (nagłówek X-Client-Id) — klient ignoruje własne zdarzenia.

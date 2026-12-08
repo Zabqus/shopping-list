@@ -5,6 +5,7 @@
 	import { goto, invalidateAll } from '$app/navigation';
 	import { untrack } from 'svelte';
 	import { api, ApiError } from '#lib/api.js';
+	import { updateAppBadge } from '#lib/badge.js';
 	import { categoryHue } from '#lib/categoryStyle.js';
 	import { connectLive } from '#lib/live.svelte.js';
 	import {
@@ -334,6 +335,16 @@
 	const total = $derived(items.length);
 	const done = $derived(checked.length);
 	const allDone = $derived(total > 0 && done === total);
+	const openOnCurrent = $derived(total - done);
+
+	/** Suma do kupienia na wszystkich listach — bieżąca z lokalnego stanu (odhaczanie od razu na ikonie). */
+	const badgeCount = $derived(
+		data.lists.reduce((sum, l) => sum + (l.id === list.id ? openOnCurrent : (l.open_count ?? 0)), 0)
+	);
+
+	$effect(() => {
+		updateAppBadge(badgeCount);
+	});
 
 	let showChecked = $state(true);
 

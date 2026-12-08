@@ -51,6 +51,11 @@ declare global {
 		new (): SpeechRecognition;
 	};
 
+	interface Navigator {
+		setAppBadge?: (contents?: number) => Promise<void>;
+		clearAppBadge?: () => Promise<void>;
+	}
+
 	interface Window {
 		SpeechRecognition?: typeof SpeechRecognition;
 		webkitSpeechRecognition?: typeof webkitSpeechRecognition;

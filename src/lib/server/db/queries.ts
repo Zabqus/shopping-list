@@ -276,6 +276,39 @@ export function deleteItem(id: number): Item | undefined {
 	return item;
 }
 
+/**
+ * Ustawia kolejność produktów w jednej kategorii (tylko nieodhaczone).
+ * `categoryId` = null oznacza „Bez kategorii” / nieznaną kategorię.
+ * Zwraca null, gdy ids nie pokrywają dokładnie tej grupy.
+ */
+export function reorderItemsInCategory(
+	listId: number,
+	categoryId: number | null,
+	ids: number[]
+): Item[] | null {
+	const open = getItems(listId).filter((i) => !i.checked);
+	const knownCategories = new Set(getCategories().map((c) => c.id));
+	const groupKey = (item: Item) =>
+		item.category_id !== null && knownCategories.has(item.category_id) ? item.category_id : null;
+
+	const inGroup = open
+		.filter((i) => groupKey(i) === categoryId)
+		.sort((a, b) => a.position - b.position || a.id - b.id);
+
+	if (ids.length !== inGroup.length) return null;
+	const expected = new Set(inGroup.map((i) => i.id));
+	if (ids.some((id) => !expected.has(id)) || new Set(ids).size !== ids.length) return null;
+
+	return transaction(() => {
+		const positions = inGroup.map((i) => i.position).sort((a, b) => a - b);
+		const stmt = getDb().prepare(
+			`UPDATE items SET position = ?, updated_at = datetime('now') WHERE id = ? AND list_id = ?`
+		);
+		ids.forEach((id, i) => stmt.run(positions[i] ?? (i + 1) * 10, id, listId));
+		return getItems(listId);
+	});
+}
+
 export function clearChecked(listId: number): Item[] {
 	return transaction(() => {
 		const removed = (

@@ -18,12 +18,17 @@
 		listenOutboxFlush,
 		outbox
 	} from '#lib/outbox.svelte.js';
+	import { formatListText, shareListText } from '#lib/share.js';
+	import type { ListTemplate } from '#lib/templates.js';
 	import type { Category, Item, ItemPatch, ShoppingList } from '#lib/types.js';
 	import AddItem from '#lib/components/AddItem.svelte';
 	import EditItemSheet from '#lib/components/EditItemSheet.svelte';
 	import ItemRow from '#lib/components/ItemRow.svelte';
 	import ListDialog from '#lib/components/ListDialog.svelte';
 	import ListsSheet from '#lib/components/ListsSheet.svelte';
+	import ShareButton from '#lib/components/ShareButton.svelte';
+	import TemplatesButton from '#lib/components/TemplatesButton.svelte';
+	import TemplatesSheet from '#lib/components/TemplatesSheet.svelte';
 	import Toast, { type ToastData } from '#lib/components/Toast.svelte';
 	import ThemeButton from '#lib/components/ThemeButton.svelte';
 	import WakeLockButton from '#lib/components/WakeLockButton.svelte';
@@ -48,6 +53,10 @@
 	let visibleOrder = $state<number[] | null>(null);
 	let draggingCat = $state<number | null>(null);
 
+	/** Tymczasowa kolejność produktów w jednej kategorii podczas przeciągania. */
+	let itemOrder = $state<{ categoryId: number; ids: number[] } | null>(null);
+	let draggingItem = $state<number | null>(null);
+
 	const categories = $derived.by(() => {
 		const all = data.categories;
 		if (!visibleOrder) return all;
@@ -69,11 +78,21 @@
 		}
 		return [...categories, NO_CATEGORY]
 			.filter((c) => byCategory.has(c.id))
-			.map((category) => ({
-				category,
-				hue: categoryHue(category),
-				items: byCategory.get(category.id)!.sort((a, b) => a.position - b.position || a.id - b.id)
-			}));
+			.map((category) => {
+				const raw = byCategory.get(category.id)!;
+				const sorted = raw.sort((a, b) => a.position - b.position || a.id - b.id);
+				const override =
+					itemOrder && itemOrder.categoryId === category.id
+						? itemOrder.ids
+								.map((id) => sorted.find((item) => item.id === id))
+								.filter((item): item is Item => Boolean(item))
+						: sorted;
+				return {
+					category,
+					hue: categoryHue(category),
+					items: override
+				};
+			});
 	});
 
 	type DragMode = 'idle' | 'pending' | 'drag' | 'scroll';
@@ -205,6 +224,110 @@
 		visibleOrder = null;
 	}
 
+	// ───────────── Przeciąganie produktów w kategorii ─────────────
+
+	type ItemDragMode = 'idle' | 'drag';
+	let itemDragMode: ItemDragMode = 'idle';
+	let itemDragPointer = -1;
+	let itemDragFrom = -1;
+	let itemStepAnchorY = 0;
+	let itemDragDirty = false;
+	let itemDragCategory = -1;
+	const ITEM_SWAP_STEP = 48;
+
+	function itemIdsInCategory(categoryId: number) {
+		return groups.find((g) => g.category.id === categoryId)?.items.map((i) => i.id) ?? [];
+	}
+
+	function moveItemVisible(from: number, to: number) {
+		if (from === to || from < 0 || to < 0 || !itemOrder) return;
+		if (to >= itemOrder.ids.length) return;
+		const ids = [...itemOrder.ids];
+		const [id] = ids.splice(from, 1);
+		ids.splice(to, 0, id);
+		itemOrder = { ...itemOrder, ids };
+		itemDragFrom = to;
+		itemDragDirty = true;
+		navigator.vibrate?.(8);
+	}
+
+	function trySwapItemByDelta(clientY: number) {
+		if (!itemOrder) return;
+		const ids = itemOrder.ids;
+		if (itemDragFrom < 0 || itemDragFrom >= ids.length) return;
+
+		let dy = clientY - itemStepAnchorY;
+		while (dy >= ITEM_SWAP_STEP && itemDragFrom < ids.length - 1) {
+			moveItemVisible(itemDragFrom, itemDragFrom + 1);
+			itemStepAnchorY += ITEM_SWAP_STEP;
+			dy = clientY - itemStepAnchorY;
+		}
+		while (dy <= -ITEM_SWAP_STEP && itemDragFrom > 0) {
+			moveItemVisible(itemDragFrom, itemDragFrom - 1);
+			itemStepAnchorY -= ITEM_SWAP_STEP;
+			dy = clientY - itemStepAnchorY;
+		}
+	}
+
+	function onItemPointerDown(e: PointerEvent, categoryId: number, itemId: number) {
+		if (draggingCat !== null) return;
+		if (e.pointerType === 'mouse' && e.button !== 0) return;
+		e.preventDefault();
+		e.stopPropagation();
+		const el = e.currentTarget as HTMLElement;
+		itemDragPointer = e.pointerId;
+		itemStepAnchorY = e.clientY;
+		itemDragMode = 'drag';
+		itemDragDirty = false;
+		itemDragCategory = categoryId;
+		itemDragFrom = itemIdsInCategory(categoryId).indexOf(itemId);
+		draggingItem = itemId;
+		itemOrder = { categoryId, ids: itemIdsInCategory(categoryId) };
+		navigator.vibrate?.(12);
+		el.setPointerCapture(e.pointerId);
+	}
+
+	function onItemPointerMove(e: PointerEvent) {
+		if (e.pointerId !== itemDragPointer || itemDragMode !== 'drag') return;
+		trySwapItemByDelta(e.clientY);
+	}
+
+	async function onItemPointerUp(e: PointerEvent) {
+		if (e.pointerId !== itemDragPointer) return;
+		const dirty = itemDragDirty;
+		const order = itemOrder;
+		const categoryId = itemDragCategory;
+		itemDragMode = 'idle';
+		itemDragPointer = -1;
+		draggingItem = null;
+		itemDragDirty = false;
+
+		if (!dirty || !order) {
+			itemOrder = null;
+			return;
+		}
+
+		try {
+			const apiCategoryId = categoryId > 0 ? categoryId : null;
+			const next = await api.reorderItems(list.id, apiCategoryId, order.ids);
+			const byId = new Map(next.map((item) => [item.id, item]));
+			items = items.map((item) => byId.get(item.id) ?? item);
+			itemOrder = null;
+		} catch (err) {
+			itemOrder = null;
+			fail(err);
+		}
+	}
+
+	function onItemPointerCancel(e: PointerEvent) {
+		if (e.pointerId !== itemDragPointer) return;
+		itemDragMode = 'idle';
+		itemDragPointer = -1;
+		draggingItem = null;
+		itemDragDirty = false;
+		itemOrder = null;
+	}
+
 	const checked = $derived(
 		items.filter((i) => i.checked).sort((a, b) => (b.checked_at ?? '').localeCompare(a.checked_at ?? ''))
 	);
@@ -265,6 +388,31 @@
 			fail(err);
 		}
 	}
+
+	async function applyTemplate(template: ListTemplate) {
+		try {
+			for (const name of template.items) {
+				upsert(await api.addItem(list.id, name));
+			}
+			showToast({
+				message: `Dodano szablon „${template.name}” (${template.items.length} produktów)`
+			});
+		} catch (err) {
+			fail(err);
+		}
+	}
+
+	async function shareList() {
+		const body = formatListText(list, items, data.categories);
+		try {
+			const result = await shareListText(list.name, body);
+			if (result === 'copied') showToast({ message: 'Skopiowano listę do schowka' });
+		} catch {
+			showToast({ message: 'Nie udało się udostępnić listy', kind: 'error' });
+		}
+	}
+
+	let templatesOpen = $state(false);
 
 	async function toggle(item: Item) {
 		const next = !item.checked;
@@ -456,6 +604,8 @@
 		<span class="list-name">{list.name}</span>
 		<svg class="chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 10l5 5 5-5" /></svg>
 	</button>
+	<TemplatesButton onclick={() => (templatesOpen = true)} />
+	<ShareButton disabled={total === 0} onclick={shareList} />
 	<ThemeButton />
 	<WakeLockButton />
 </header>
@@ -499,21 +649,24 @@
 	{#if showTip && total > 0}
 		<div class="banner tip" transition:slide={{ duration: 180 }}>
 			<span>
-				👉 Przesuń w prawo — <b>kupione</b>, w lewo — <b>usuń</b>. Przytrzymaj produkt — <b>edycja</b>,
-				przytrzymaj kategorię i przeciągnij — <b>kolejność alejek</b>.
+				👉 Przesuń w prawo — <b>kupione</b>, w lewo — <b>usuń</b>. Przytrzymaj produkt — <b>edycja</b>.
+				Uchwyt przy produkcie — <b>kolejność</b>, przytrzymaj kategorię — <b>kolejność alejek</b>.
 			</span>
 			<button type="button" onclick={hideTip} aria-label="Zamknij podpowiedź">OK</button>
 		</div>
 	{/if}
 
 	{#key list.id}
-		<main class:reordering={draggingCat !== null}>
+		<main class:reordering={draggingCat !== null || draggingItem !== null}>
 			{#if total === 0}
 				<div class="empty" in:fade={{ duration: 200 }}>
 					<div class="empty-art" aria-hidden="true">🧺</div>
 					<h2>Pusto tutaj</h2>
-					<p>Wpisz produkt na dole ekranu, np.</p>
+					<p>Wpisz produkt, dodaj głosem albo wybierz szablon.</p>
 					<p class="examples"><span>2 mleko</span><span>chleb</span><span>1kg ziemniaki</span></p>
+					<button type="button" class="templates-cta" onclick={() => (templatesOpen = true)}>
+						Szablony: Grill, Wyjazd…
+					</button>
 				</div>
 			{/if}
 
@@ -551,8 +704,26 @@
 					</h2>
 					<ul>
 						{#each group.items as item (item.id)}
-							<li animate:flip={{ duration: 200 }} transition:slide={{ duration: 200 }}>
-								<ItemRow {item} ontoggle={toggle} ondelete={remove} onedit={(i) => (editing = i)} />
+							<li
+								class="item-line"
+								class:dragging={draggingItem === item.id}
+								animate:flip={{ duration: draggingItem !== null ? 0 : 200 }}
+								transition:slide={{ duration: draggingItem !== null ? 0 : 200 }}
+							>
+								<button
+									type="button"
+									class="item-grip"
+									aria-label="Przeciągnij {item.name}"
+									onpointerdown={(e) => onItemPointerDown(e, group.category.id, item.id)}
+									onpointermove={onItemPointerMove}
+									onpointerup={onItemPointerUp}
+									onpointercancel={onItemPointerCancel}
+								>
+									<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 7h8M8 12h8M8 17h8" /></svg>
+								</button>
+								<div class="item-main">
+									<ItemRow {item} ontoggle={toggle} ondelete={remove} onedit={(i) => (editing = i)} />
+								</div>
 							</li>
 						{/each}
 					</ul>
@@ -618,6 +789,7 @@
 	ondelete={remove}
 	onclose={() => (editing = null)}
 />
+<TemplatesSheet bind:open={templatesOpen} onapply={applyTemplate} />
 <Toast {toast} ondismiss={() => (toast = null)} />
 
 <style>
@@ -903,8 +1075,54 @@
 		padding: 0 0 0.35rem;
 	}
 
-	li + li {
+	.item-line {
+		display: flex;
+		align-items: stretch;
 		border-top: 1px solid var(--border);
+	}
+
+	.item-line:first-child {
+		border-top: 0;
+	}
+
+	.item-line.dragging {
+		z-index: 4;
+		background: var(--surface);
+		box-shadow: var(--shadow);
+		position: relative;
+	}
+
+	.item-grip {
+		flex: none;
+		display: grid;
+		place-items: center;
+		width: 36px;
+		border: 0;
+		background: none;
+		color: var(--text-muted);
+		opacity: 0.5;
+		cursor: grab;
+		touch-action: none;
+	}
+
+	.item-grip:active {
+		cursor: grabbing;
+		opacity: 0.85;
+		background: var(--chip);
+	}
+
+	.item-grip svg {
+		width: 18px;
+		height: 18px;
+		fill: none;
+		stroke: currentColor;
+		stroke-width: 2.2;
+		stroke-linecap: round;
+	}
+
+	.item-main {
+		flex: 1;
+		min-width: 0;
 	}
 
 	/* ───── Koszyk ───── */
@@ -916,6 +1134,10 @@
 
 	.basket :global(.row) {
 		background: transparent;
+	}
+
+	.basket li + li {
+		border-top: 1px solid var(--border);
 	}
 
 	.basket-header {
@@ -995,6 +1217,19 @@
 		color: var(--text);
 		font-size: 0.9rem;
 		font-weight: 600;
+	}
+
+	.templates-cta {
+		margin-top: 1.1rem;
+		min-height: 44px;
+		padding: 0 1.1rem;
+		border: 0;
+		border-radius: 99px;
+		background: var(--accent);
+		color: var(--accent-contrast);
+		font: inherit;
+		font-weight: 700;
+		cursor: pointer;
 	}
 
 	@media (prefers-reduced-motion: reduce) {

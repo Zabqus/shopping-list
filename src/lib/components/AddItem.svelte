@@ -1,8 +1,9 @@
 <script lang="ts">
+	import { onMount } from 'svelte';
 	import { api } from '#lib/api.js';
 	import { categoryHue } from '#lib/categoryStyle.js';
 	import { quantityPrefix } from '#lib/format.js';
-	import { parseItem } from '#lib/parse.js';
+	import { formatParsedItem, parseItem, parseItems } from '#lib/parse.js';
 	import type { Category, Suggestion } from '#lib/types.js';
 
 	let {
@@ -12,7 +13,7 @@
 	}: {
 		listId: number;
 		categories: Category[];
-		onadd: (text: string) => void;
+		onadd: (text: string) => void | Promise<void>;
 	} = $props();
 
 	let input: HTMLInputElement;
@@ -21,11 +22,57 @@
 	let frequent = $state<Suggestion[]>([]);
 	let focused = $state(false);
 	let keyboard = $state(0);
+	let voiceSupported = $state(false);
+	let listening = $state(false);
+	let recognition: SpeechRecognition | null = null;
 
 	const category = (id: number | null) => categories.find((c) => c.id === id);
 	const parsed = $derived(parseItem(text));
 	const showSuggestions = $derived(focused && suggestions.length > 0);
 	const showBuyAgain = $derived(focused && !parsed.name.trim() && frequent.length > 0);
+
+	onMount(() => {
+		const SpeechRecognitionCtor =
+			window.SpeechRecognition ?? window.webkitSpeechRecognition ?? null;
+		voiceSupported = SpeechRecognitionCtor !== null && window.isSecureContext;
+		if (!SpeechRecognitionCtor) return;
+
+		const rec = new SpeechRecognitionCtor();
+		rec.lang = 'pl-PL';
+		rec.interimResults = false;
+		rec.maxAlternatives = 1;
+		rec.continuous = false;
+
+		rec.onresult = (event) => {
+			const transcript = event.results[0]?.[0]?.transcript?.trim() ?? '';
+			if (!transcript) return;
+			const items = parseItems(transcript);
+			for (const item of items) void onadd(formatParsedItem(item));
+			navigator.vibrate?.(items.length > 1 ? [12, 40, 12] : 12);
+			text = '';
+			suggestions = [];
+		};
+
+		rec.onerror = () => {
+			listening = false;
+		};
+
+		rec.onend = () => {
+			listening = false;
+		};
+
+		recognition = rec;
+		return () => {
+			rec.onresult = null;
+			rec.onerror = null;
+			rec.onend = null;
+			try {
+				rec.abort();
+			} catch {
+				// ignorujemy — sesja mogła już być zamknięta
+			}
+		};
+	});
 
 	// Podpowiedzi przy pisaniu; „Kup znowu” gdy pole puste i ma fokus.
 	$effect(() => {
@@ -84,7 +131,9 @@
 	function submit(value: string) {
 		const trimmed = value.trim();
 		if (!trimmed) return;
-		onadd(trimmed);
+		// Wpis ręczny też może mieć „chleb i masło” albo listę po przecinku.
+		const parts = /[,;]|\s+i\s+|\s+oraz\s+/i.test(trimmed) ? parseItems(trimmed) : [parseItem(trimmed)];
+		for (const item of parts) void onadd(formatParsedItem(item));
 		text = '';
 		suggestions = [];
 		input.focus(); // klawiatura zostaje — można od razu wpisać kolejny produkt
@@ -98,6 +147,22 @@
 		frequent = frequent.filter((f) => f.name !== suggestion.name);
 		navigator.vibrate?.(10);
 		submit(suggestion.name);
+	}
+
+	function toggleVoice() {
+		if (!recognition) return;
+		if (listening) {
+			recognition.stop();
+			listening = false;
+			return;
+		}
+		try {
+			listening = true;
+			recognition.start();
+			navigator.vibrate?.(10);
+		} catch {
+			listening = false;
+		}
 	}
 </script>
 
@@ -150,13 +215,29 @@
 			submit(text);
 		}}
 	>
+		{#if voiceSupported}
+			<button
+				type="button"
+				class="mic"
+				class:listening
+				aria-pressed={listening}
+				aria-label={listening ? 'Zatrzymaj nagrywanie' : 'Dodaj głosem'}
+				title={listening ? 'Słucham… tapnij, by zakończyć' : 'Dodaj głosem'}
+				onclick={toggleVoice}
+			>
+				<svg viewBox="0 0 24 24" aria-hidden="true">
+					<path d="M12 3a3 3 0 0 1 3 3v5a3 3 0 0 1-6 0V6a3 3 0 0 1 3-3z" />
+					<path d="M19 11a7 7 0 0 1-14 0M12 18v3" />
+				</svg>
+			</button>
+		{/if}
 		<input
 			bind:this={input}
 			bind:value={text}
 			onfocus={() => (focused = true)}
 			onblur={() => (focused = false)}
 			type="text"
-			placeholder="Dodaj produkt…"
+			placeholder={listening ? 'Słucham…' : 'Dodaj produkt…'}
 			aria-label="Nowy produkt, np. 2 mleko"
 			autocomplete="off"
 			autocapitalize="sentences"
@@ -219,6 +300,7 @@
 		color: var(--text-muted);
 	}
 
+	.mic,
 	.submit {
 		flex: none;
 		display: grid;
@@ -227,17 +309,34 @@
 		height: 52px;
 		border: 0;
 		border-radius: 50%;
-		background: var(--accent);
-		color: var(--accent-contrast);
 		cursor: pointer;
-		box-shadow: 0 4px 14px var(--accent-shadow);
 		transition:
 			transform 0.12s,
-			opacity 0.15s;
+			opacity 0.15s,
+			background 0.15s,
+			color 0.15s;
 	}
 
+	.mic {
+		background: var(--chip);
+		color: var(--text-muted);
+	}
+
+	.mic.listening {
+		background: var(--danger-soft);
+		color: var(--danger);
+		animation: pulse 1.2s ease-in-out infinite;
+	}
+
+	.mic:active,
 	.submit:active {
 		transform: scale(0.92);
+	}
+
+	.submit {
+		background: var(--accent);
+		color: var(--accent-contrast);
+		box-shadow: 0 4px 14px var(--accent-shadow);
 	}
 
 	.submit:disabled {
@@ -245,6 +344,7 @@
 		box-shadow: none;
 	}
 
+	.mic svg,
 	.submit svg {
 		width: 26px;
 		height: 26px;
@@ -252,6 +352,13 @@
 		stroke: currentColor;
 		stroke-width: 2.6;
 		stroke-linecap: round;
+		stroke-linejoin: round;
+	}
+
+	@keyframes pulse {
+		50% {
+			transform: scale(1.06);
+		}
 	}
 
 	/* Podpowiedzi nad polem, najlepsza najbliżej kciuka */
@@ -365,5 +472,11 @@
 		border-radius: 50%;
 		background: hsl(var(--hue) 70% var(--tint-l));
 		font-size: 0.9rem;
+	}
+
+	@media (prefers-reduced-motion: reduce) {
+		.mic.listening {
+			animation: none;
+		}
 	}
 </style>

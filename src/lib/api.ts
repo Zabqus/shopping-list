@@ -69,5 +69,9 @@ export const api = {
 			(r) => (r.ok ? (r.json() as Promise<Suggestion[]>) : [])
 		),
 
-	reorderCategories: (ids: number[]) => request<Category[]>('PUT', '/api/categories', { ids })
+	reorderCategories: (ids: number[]) => request<Category[]>('PUT', '/api/categories', { ids }),
+
+	/** Kolejność produktów w kategorii: categoryId = null → „Bez kategorii”. */
+	reorderItems: (listId: number, categoryId: number | null, ids: number[]) =>
+		request<Item[]>('PUT', `/api/lists/${listId}/items`, { category_id: categoryId, ids })
 };

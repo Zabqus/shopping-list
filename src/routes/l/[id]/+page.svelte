@@ -500,6 +500,28 @@
 		}
 	}
 
+	async function clearEntireList() {
+		if (total === 0) return;
+		if (!confirm(`Wyczyścić całą listę „${list.name}”? (${total} ${plural(total, 'produkt', 'produkty', 'produktów')})`)) {
+			return;
+		}
+		const listId = list.id;
+		const snapshot = [...items];
+		items = [];
+		try {
+			const removed = await api.clearList(listId);
+			if (removed.length === 0) return;
+			showToast({
+				message: `Wyczyszczono listę (${removed.length})`,
+				actionLabel: 'Cofnij',
+				onaction: () => restore(removed, listId)
+			});
+		} catch (err) {
+			items = snapshot;
+			fail(err);
+		}
+	}
+
 	function plural(n: number, one: string, few: string, many: string) {
 		if (n === 1) return one;
 		const mod10 = n % 10;
@@ -626,8 +648,11 @@
 	{#if total > 0}
 		<div class="progress" class:complete={allDone}>
 			<div class="progress-text">
-				<span><b>{done}</b> z {total} w koszyku</span>
-				{#if allDone}<span class="hooray">Wszystko kupione 🎉</span>{/if}
+				<span>
+					<b>{done}</b> z {total} w koszyku
+					{#if allDone}<span class="hooray"> · Wszystko kupione 🎉</span>{/if}
+				</span>
+				<button type="button" class="clear-all" onclick={clearEntireList}>Wyczyść listę</button>
 			</div>
 			<div
 				class="track"
@@ -903,6 +928,18 @@
 	.hooray {
 		font-weight: 700;
 		color: var(--accent);
+	}
+
+	.clear-all {
+		flex: none;
+		border: 0;
+		background: none;
+		padding: 0.15rem 0;
+		color: var(--danger);
+		font: inherit;
+		font-size: 0.88rem;
+		font-weight: 700;
+		cursor: pointer;
 	}
 
 	.track {

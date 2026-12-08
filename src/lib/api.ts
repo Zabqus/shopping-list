@@ -55,6 +55,7 @@ export const api = {
 	updateItem: (id: number, patch: ItemPatch) => request<Item>('PATCH', `/api/items/${id}`, patch),
 	deleteItem: (id: number) => request<Item>('DELETE', `/api/items/${id}`),
 	clearChecked: (listId: number) => request<Item[]>('POST', `/api/lists/${listId}/clear-checked`),
+	clearList: (listId: number) => request<Item[]>('POST', `/api/lists/${listId}/clear`),
 	restoreItems: (listId: number, items: Item[]) =>
 		request<Item[]>('POST', `/api/lists/${listId}/restore`, { items }),
 

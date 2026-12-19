@@ -27,7 +27,6 @@
 	} from '#lib/outbox.svelte.js';
 	import { formatParsedItem } from '#lib/parse.js';
 	import { formatListText, shareListText } from '#lib/share.js';
-	import type { ListTemplate } from '#lib/templates.js';
 	import type { Category, Item, ItemPatch, ShoppingList } from '#lib/types.js';
 	import AddItem from '#lib/components/AddItem.svelte';
 	import EditItemSheet from '#lib/components/EditItemSheet.svelte';
@@ -429,19 +428,27 @@
 		}
 	}
 
-	async function applyTemplate(template: ListTemplate) {
+	function countLabel(n: number) {
+		if (n === 1) return '1 produkt';
+		const mod10 = n % 10;
+		const mod100 = n % 100;
+		const few = mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14);
+		return `${n} ${few ? 'produkty' : 'produktów'}`;
+	}
+
+	async function applyTemplate(template: { name: string; items: string[] }) {
 		try {
 			for (const name of template.items) {
 				upsert(await api.addItem(list.id, name));
 			}
 			showToast({
-				message: `Dodano szablon „${template.name}” (${template.items.length} produktów)`
+				message: `Dodano szablon „${template.name}” (${countLabel(template.items.length)})`
 			});
 		} catch (err) {
 			if (isNetworkError(err)) {
 				for (const name of template.items) await queueAdd(name);
 				showToast({
-					message: `Dodano szablon „${template.name}” (${template.items.length} produktów)`
+					message: `Dodano szablon „${template.name}” (${countLabel(template.items.length)})`
 				});
 				return;
 			}
@@ -460,6 +467,8 @@
 	}
 
 	let templatesOpen = $state(false);
+	let templatesRev = $state(0);
+	const templateItems = $derived(items.map((item) => formatParsedItem(item)));
 
 	async function toggle(item: Item) {
 		const next = !item.checked;
@@ -732,6 +741,7 @@
 						refresh();
 					}
 				} else {
+					if (event.type === 'templates') templatesRev += 1;
 					// Też zmiany na innych listach — odświeżają liczniki w panelu list.
 					refresh();
 				}
@@ -960,7 +970,14 @@
 	ondelete={remove}
 	onclose={() => (editing = null)}
 />
-<TemplatesSheet bind:open={templatesOpen} onapply={applyTemplate} />
+<TemplatesSheet
+	bind:open={templatesOpen}
+	onapply={applyTemplate}
+	currentItems={templateItems}
+	defaultName={list.name}
+	revision={templatesRev}
+	onnotice={(message, kind) => showToast({ message, kind })}
+/>
 <Toast {toast} ondismiss={() => (toast = null)} />
 
 <style>

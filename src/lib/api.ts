@@ -7,7 +7,8 @@ import type {
 	PurchaseStat,
 	ShoppingList,
 	Suggestion,
-	Member
+	Member,
+	SavedTemplate
 } from '#lib/types.js';
 import { member } from '#lib/member.svelte.js';
 
@@ -94,5 +95,10 @@ export const api = {
 	history: () => request<{ purchases: Purchase[]; stats: PurchaseStat[] }>('GET', '/api/history'),
 
 	members: () => request<Member[]>('GET', '/api/members'),
-	rememberMember: (name: string) => request<Member[]>('POST', '/api/members', { name })
+	rememberMember: (name: string) => request<Member[]>('POST', '/api/members', { name }),
+
+	templates: () => request<SavedTemplate[]>('GET', '/api/templates'),
+	saveTemplate: (name: string, items: string[], icon: string | null = '📝') =>
+		request<SavedTemplate>('POST', '/api/templates', { name, items, icon }),
+	deleteTemplate: (id: number) => request<void>('DELETE', `/api/templates/${id}`)
 };

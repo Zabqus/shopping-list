@@ -8,6 +8,7 @@ import type {
 	Product,
 	Purchase,
 	PurchaseStat,
+	SavedTemplate,
 	ShoppingList,
 	Suggestion
 } from '#lib/types.js';
@@ -510,6 +511,69 @@ export function getPurchaseStats(limit = 30): PurchaseStat[] {
 	});
 }
 
+// ───────────────────────── Własne szablony ─────────────────────────
+
+function templateItems(templateId: number): string[] {
+	return (
+		getDb()
+			.prepare('SELECT text FROM template_items WHERE template_id = ? ORDER BY position, id')
+			.all(templateId) as { text: string }[]
+	).map((row) => row.text);
+}
+
+function toTemplate(row: { id: number; name: string; icon: string | null; created_at: string }): SavedTemplate {
+	return { ...row, items: templateItems(row.id) };
+}
+
+export function getTemplates(): SavedTemplate[] {
+	return (
+		getDb().prepare('SELECT id, name, icon, created_at FROM templates ORDER BY name COLLATE NOCASE').all() as {
+			id: number;
+			name: string;
+			icon: string | null;
+			created_at: string;
+		}[]
+	).map(toTemplate);
+}
+
+export function getTemplate(id: number): SavedTemplate | undefined {
+	const row = getDb().prepare('SELECT id, name, icon, created_at FROM templates WHERE id = ?').get(id) as
+		| { id: number; name: string; icon: string | null; created_at: string }
+		| undefined;
+	return row ? toTemplate(row) : undefined;
+}
+
+/** Zapisuje szablon. Ta sama nazwa nadpisuje poprzedni zestaw produktów. */
+export function saveTemplate(name: string, icon: string | null, items: string[]): SavedTemplate {
+	const cleaned = items.map((t) => t.trim()).filter(Boolean);
+	if (cleaned.length === 0) throw new Error('Szablon musi zawierać przynajmniej jeden produkt');
+
+	return transaction(() => {
+		const db = getDb();
+		const existing = db.prepare('SELECT id FROM templates WHERE name = ? COLLATE NOCASE').get(name) as
+			| { id: number }
+			| undefined;
+
+		let id: number;
+		if (existing) {
+			id = existing.id;
+			db.prepare('UPDATE templates SET name = ?, icon = ? WHERE id = ?').run(name, icon, id);
+			db.prepare('DELETE FROM template_items WHERE template_id = ?').run(id);
+		} else {
+			const { lastInsertRowid } = db.prepare('INSERT INTO templates (name, icon) VALUES (?, ?)').run(name, icon);
+			id = Number(lastInsertRowid);
+		}
+
+		const insert = db.prepare('INSERT INTO template_items (template_id, text, position) VALUES (?, ?, ?)');
+		cleaned.forEach((text, i) => insert.run(id, text.slice(0, 200), i));
+		return getTemplate(id)!;
+	});
+}
+
+export function deleteTemplate(id: number): boolean {
+	return getDb().prepare('DELETE FROM templates WHERE id = ?').run(id).changes > 0;
+}
+
 // ───────────────────────── Eksport / import ─────────────────────────
 
 export function exportAll(): DataExport {
@@ -524,6 +588,7 @@ export function exportAll(): DataExport {
 		toPurchase
 	);
 	const members = getMembers();
+	const templates = getTemplates();
 
 	return {
 		version: 1,
@@ -533,7 +598,8 @@ export function exportAll(): DataExport {
 		items,
 		products,
 		purchases,
-		members
+		members,
+		templates
 	};
 }
 
@@ -653,6 +719,22 @@ export function importAll(raw: unknown): { lists: number; items: number; purchas
 		if (!name) return [];
 		return [{ name, last_seen_at: optText(o.last_seen_at) ?? new Date().toISOString() }];
 	});
+	const templates = asArray(data.templates ?? [], 'templates').map((row, i) => {
+		const o = asObject(row, `templates[${i}]`);
+		const items = asArray(o.items, `templates[${i}].items`).map((text, j) => {
+			if (typeof text !== 'string' || !text.trim()) {
+				throw new Error(`Pole „templates[${i}].items[${j}]” musi być tekstem`);
+			}
+			return text.trim().slice(0, 200);
+		});
+		return {
+			id: optInt(o.id),
+			name: reqText(o.name, 'name').slice(0, 60),
+			icon: optText(o.icon)?.slice(0, 16) ?? null,
+			created_at: optText(o.created_at) ?? new Date().toISOString(),
+			items
+		};
+	});
 
 	if (lists.length === 0) throw new Error('Eksport musi zawierać przynajmniej jedną listę');
 	if (categories.length === 0) throw new Error('Eksport musi zawierać kategorie');
@@ -668,6 +750,8 @@ export function importAll(raw: unknown): { lists: number; items: number; purchas
 		db.exec('DELETE FROM lists');
 		db.exec('DELETE FROM categories');
 		db.exec('DELETE FROM members');
+		db.exec('DELETE FROM template_items');
+		db.exec('DELETE FROM templates');
 
 		const insCat = db.prepare('INSERT INTO categories (id, name, icon, position) VALUES (?, ?, ?, ?)');
 		for (const c of categories) insCat.run(c.id, c.name, c.icon, c.position);
@@ -740,8 +824,20 @@ export function importAll(raw: unknown): { lists: number; items: number; purchas
 		}
 		for (const p of purchases) addMember(p.purchased_by, p.purchased_at);
 
+		const insTpl = db.prepare('INSERT INTO templates (id, name, icon, created_at) VALUES (?, ?, ?, ?)');
+		const insTplAuto = db.prepare('INSERT INTO templates (name, icon, created_at) VALUES (?, ?, ?)');
+		const insTplItem = db.prepare(
+			'INSERT INTO template_items (template_id, text, position) VALUES (?, ?, ?)'
+		);
+		for (const t of templates) {
+			if (t.items.length === 0) continue;
+			const id = t.id ?? Number(insTplAuto.run(t.name, t.icon, t.created_at).lastInsertRowid);
+			if (t.id) insTpl.run(t.id, t.name, t.icon, t.created_at);
+			t.items.forEach((text, i) => insTplItem.run(id, text, i));
+		}
+
 		// Przywróć sekwencje AUTOINCREMENT po ręcznym wstawianiu id.
-		for (const table of ['lists', 'categories', 'items', 'purchases'] as const) {
+		for (const table of ['lists', 'categories', 'items', 'purchases', 'templates', 'template_items'] as const) {
 			const max = (db.prepare(`SELECT COALESCE(MAX(id), 0) AS m FROM ${table}`).get() as { m: number })
 				.m;
 			db.prepare('DELETE FROM sqlite_sequence WHERE name = ?').run(table);

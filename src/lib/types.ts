@@ -83,6 +83,16 @@ export interface Member {
 	last_seen_at: string;
 }
 
+/** Własny szablon zapisany z bieżącej listy. */
+export interface SavedTemplate {
+	id: number;
+	name: string;
+	icon: string | null;
+	created_at: string;
+	/** Wpisy w formacie pola dodawania, np. „2 l mleko”. */
+	items: string[];
+}
+
 /** Statystyka częstotliwości zakupów jednego produktu. */
 export interface PurchaseStat {
 	name: string;
@@ -102,6 +112,7 @@ export interface DataExport {
 	products: Product[];
 	purchases: Purchase[];
 	members?: Member[];
+	templates?: SavedTemplate[];
 }
 
 /**
@@ -115,4 +126,5 @@ export type ChangeEvent = (
 	| { type: 'items-restored'; listId: number }
 	| { type: 'items-reordered'; listId: number }
 	| { type: 'categories'; action: 'reordered' }
+	| { type: 'templates' }
 ) & { source?: string };

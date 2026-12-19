@@ -1,4 +1,5 @@
 import { error } from '@sveltejs/kit';
+import { normalizeMemberName } from '#lib/member.js';
 import type { ItemPatch } from '#lib/types.js';
 
 export function parseId(value: string | undefined): number {
@@ -19,6 +20,17 @@ export async function readJson(request: Request): Promise<Record<string, unknown
 
 /** Id klienta (karty przeglądarki) — trafia do zdarzeń SSE, żeby klient mógł zignorować własne zmiany. */
 export const clientId = (request: Request) => request.headers.get('x-client-id')?.slice(0, 64) || undefined;
+
+/** Imię domownika z nagłówka X-Member-Name (URL-encoded, bo w imionach bywają polskie znaki). */
+export function memberName(request: Request): string | null {
+	const raw = request.headers.get('x-member-name');
+	if (!raw) return null;
+	try {
+		return normalizeMemberName(decodeURIComponent(raw));
+	} catch {
+		return normalizeMemberName(raw);
+	}
+}
 
 export function text(value: unknown, field: string, max = 200): string {
 	if (typeof value !== 'string' || !value.trim()) error(400, `Pole „${field}” jest wymagane`);

@@ -1,7 +1,7 @@
 import { error, json } from '@sveltejs/kit';
 import { addItemFromText, getItems, getList, reorderItemsInCategory } from '#lib/server/db/queries.js';
 import { broadcast } from '#lib/server/events.js';
-import { clientId, parseId, readJson, text } from '#lib/server/http.js';
+import { clientId, memberName, parseId, readJson, text } from '#lib/server/http.js';
 import type { RequestHandler } from './$types';
 
 function requireList(value: string) {
@@ -16,7 +16,7 @@ export const GET: RequestHandler = ({ params }) => json(getItems(requireList(par
 export const POST: RequestHandler = async ({ params, request }) => {
 	const listId = requireList(params.id);
 	const body = await readJson(request);
-	const result = addItemFromText(listId, text(body.text, 'text'));
+	const result = addItemFromText(listId, text(body.text, 'text'), memberName(request));
 	if (!result) error(400, 'Pusta nazwa produktu');
 
 	broadcast({

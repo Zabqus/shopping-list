@@ -25,6 +25,10 @@ export interface Item {
 	category_id: number | null;
 	checked: boolean;
 	checked_at: string | null;
+	/** Imię osoby, która dodała produkt (null = nie wybrano / stare dane). */
+	added_by: string | null;
+	/** Imię osoby, która odhaczyła produkt. */
+	checked_by: string | null;
 	position: number;
 	created_at: string;
 	updated_at: string;
@@ -69,6 +73,14 @@ export interface Purchase {
 	unit: string | null;
 	category_id: number | null;
 	purchased_at: string;
+	/** Imię osoby, która odhaczyła produkt przed wyczyszczeniem koszyka. */
+	purchased_by: string | null;
+}
+
+/** Domownik znany serwerowi (do wyboru imienia na urządzeniu). */
+export interface Member {
+	name: string;
+	last_seen_at: string;
 }
 
 /** Statystyka częstotliwości zakupów jednego produktu. */
@@ -89,6 +101,7 @@ export interface DataExport {
 	items: Item[];
 	products: Product[];
 	purchases: Purchase[];
+	members?: Member[];
 }
 
 /**

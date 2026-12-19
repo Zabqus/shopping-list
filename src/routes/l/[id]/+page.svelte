@@ -7,18 +7,25 @@
 	import { api, ApiError } from '#lib/api.js';
 	import { updateAppBadge } from '#lib/badge.js';
 	import { categoryHue } from '#lib/categoryStyle.js';
+	import { initMember, member } from '#lib/member.svelte.js';
 	import { connectLive } from '#lib/live.svelte.js';
 	import {
+		allocTempId,
 		applyOutbox,
 		cancelDelete,
+		dropLocalItem,
+		enqueueAdd,
 		enqueueDelete,
+		enqueuePatch,
 		enqueueUpdate,
 		flushOutbox,
 		initOutbox,
 		isNetworkError,
 		listenOutboxFlush,
-		outbox
+		outbox,
+		previewAdd
 	} from '#lib/outbox.svelte.js';
+	import { formatParsedItem } from '#lib/parse.js';
 	import { formatListText, shareListText } from '#lib/share.js';
 	import type { ListTemplate } from '#lib/templates.js';
 	import type { Category, Item, ItemPatch, ShoppingList } from '#lib/types.js';
@@ -28,6 +35,7 @@
 	import ListDialog from '#lib/components/ListDialog.svelte';
 	import DataSheet from '#lib/components/DataSheet.svelte';
 	import ListsSheet from '#lib/components/ListsSheet.svelte';
+	import MemberSheet from '#lib/components/MemberSheet.svelte';
 	import ShareButton from '#lib/components/ShareButton.svelte';
 	import TemplatesButton from '#lib/components/TemplatesButton.svelte';
 	import TemplatesSheet from '#lib/components/TemplatesSheet.svelte';
@@ -44,7 +52,7 @@
 
 	$effect.pre(() => {
 		const serverItems = data.items;
-		items = untrack(() => applyOutbox(serverItems));
+		items = untrack(() => applyOutbox(serverItems, data.list.id));
 	});
 
 	// ───────────── Grupowanie + kolejność alejek (przeciąganie na liście) ─────────────
@@ -401,10 +409,22 @@
 		items = items.some((i) => i.id === item.id) ? items.map((i) => (i.id === item.id ? item : i)) : [...items, item];
 	};
 
+	async function queueAdd(text: string) {
+		await initOutbox();
+		const tempId = allocTempId();
+		items = previewAdd(items, list.id, text, tempId);
+		await enqueueAdd(list.id, text, tempId);
+		syncOutbox();
+	}
+
 	async function addItem(text: string) {
 		try {
 			upsert(await api.addItem(list.id, text));
 		} catch (err) {
+			if (isNetworkError(err)) {
+				await queueAdd(text);
+				return;
+			}
 			fail(err);
 		}
 	}
@@ -418,6 +438,13 @@
 				message: `Dodano szablon „${template.name}” (${template.items.length} produktów)`
 			});
 		} catch (err) {
+			if (isNetworkError(err)) {
+				for (const name of template.items) await queueAdd(name);
+				showToast({
+					message: `Dodano szablon „${template.name}” (${template.items.length} produktów)`
+				});
+				return;
+			}
 			fail(err);
 		}
 	}
@@ -436,7 +463,17 @@
 
 	async function toggle(item: Item) {
 		const next = !item.checked;
-		upsert({ ...item, checked: next, checked_at: next ? new Date().toISOString() : null });
+		upsert({
+			...item,
+			checked: next,
+			checked_at: next ? new Date().toISOString() : null,
+			checked_by: next ? member.name : null
+		});
+		if (item.id < 0) {
+			await enqueueUpdate(item.id, next);
+			syncOutbox();
+			return;
+		}
 		try {
 			upsert(await api.updateItem(item.id, { checked: next }));
 		} catch (err) {
@@ -451,9 +488,19 @@
 
 	async function saveItem(item: Item, patch: ItemPatch) {
 		upsert({ ...item, ...patch });
+		if (item.id < 0) {
+			await enqueuePatch(item.id, patch);
+			syncOutbox();
+			return;
+		}
 		try {
 			upsert(await api.updateItem(item.id, patch));
 		} catch (err) {
+			if (isNetworkError(err)) {
+				await enqueuePatch(item.id, patch);
+				syncOutbox();
+				return;
+			}
 			fail(err);
 		}
 	}
@@ -467,8 +514,43 @@
 		}
 	}
 
+	async function queueDeletes(removed: Item[]) {
+		for (const item of removed) {
+			if (item.id < 0) await dropLocalItem(item.id);
+			else await enqueueDelete(item.id);
+		}
+		syncOutbox();
+	}
+
+	async function undoQueued(removed: Item[], listId: number) {
+		const flushed: Item[] = [];
+		for (const item of removed) {
+			if (item.id < 0) {
+				upsert(item);
+				await enqueueAdd(
+					item.list_id,
+					formatParsedItem({ name: item.name, quantity: item.quantity, unit: item.unit }),
+					item.id
+				);
+				continue;
+			}
+			if (await cancelDelete(item.id)) upsert(item);
+			else flushed.push(item);
+		}
+		if (flushed.length) await restore(flushed, listId);
+	}
+
 	async function remove(item: Item) {
 		items = items.filter((i) => i.id !== item.id);
+		if (item.id < 0) {
+			await dropLocalItem(item.id);
+			showToast({
+				message: `Usunięto „${item.name}”`,
+				actionLabel: 'Cofnij',
+				onaction: () => undoQueued([item], item.list_id)
+			});
+			return;
+		}
 		try {
 			const removed = await api.deleteItem(item.id);
 			showToast({
@@ -482,9 +564,7 @@
 				showToast({
 					message: `Usunięto „${item.name}”`,
 					actionLabel: 'Cofnij',
-					onaction: async () => {
-						if (await cancelDelete(item.id)) upsert(item);
-					}
+					onaction: () => undoQueued([item], item.list_id)
 				});
 				syncOutbox();
 				return;
@@ -495,16 +575,26 @@
 
 	async function clearChecked() {
 		const listId = list.id;
+		const removed = items.filter((i) => i.checked);
 		items = items.filter((i) => !i.checked);
 		try {
-			const removed = await api.clearChecked(listId);
-			if (removed.length === 0) return;
+			const gone = await api.clearChecked(listId);
+			if (gone.length === 0) return;
 			showToast({
-				message: `Usunięto ${removed.length} ${plural(removed.length, 'produkt', 'produkty', 'produktów')}`,
+				message: `Usunięto ${gone.length} ${plural(gone.length, 'produkt', 'produkty', 'produktów')}`,
 				actionLabel: 'Cofnij',
-				onaction: () => restore(removed, listId)
+				onaction: () => restore(gone, listId)
 			});
 		} catch (err) {
+			if (isNetworkError(err)) {
+				await queueDeletes(removed);
+				showToast({
+					message: `Usunięto ${removed.length} ${plural(removed.length, 'produkt', 'produkty', 'produktów')}`,
+					actionLabel: 'Cofnij',
+					onaction: () => undoQueued(removed, listId)
+				});
+				return;
+			}
 			fail(err);
 		}
 	}
@@ -526,6 +616,15 @@
 				onaction: () => restore(removed, listId)
 			});
 		} catch (err) {
+			if (isNetworkError(err)) {
+				await queueDeletes(snapshot);
+				showToast({
+					message: `Wyczyszczono listę (${snapshot.length})`,
+					actionLabel: 'Cofnij',
+					onaction: () => undoQueued(snapshot, listId)
+				});
+				return;
+			}
 			items = snapshot;
 			fail(err);
 		}
@@ -544,6 +643,7 @@
 
 	let listsOpen = $state(false);
 	let dataOpen = $state(false);
+	let memberOpen = $state(false);
 	let listDialog: ListDialog;
 
 	async function saveList({ id, name, icon }: { id: number | null; name: string; icon: string }) {
@@ -580,7 +680,16 @@
 	};
 
 	function syncOutbox() {
-		void flushOutbox({ onSynced: upsert }).then(() => {
+		void flushOutbox({
+			onSynced: upsert,
+			onAdded: (tempId, item) => {
+				items = items.filter((i) => i.id !== tempId);
+				upsert(item);
+			},
+			onDeleted: (itemId) => {
+				items = items.filter((i) => i.id !== itemId);
+			}
+		}).then(() => {
 			if (outbox.pending === 0) refresh();
 		});
 	}
@@ -603,8 +712,12 @@
 	);
 
 	onMount(() => {
+		initMember();
+		if (!member.asked) memberOpen = true;
+		if (member.name) void api.rememberMember(member.name).catch(() => {});
+
 		void initOutbox().then(() => {
-			items = applyOutbox(data.items);
+			items = applyOutbox(data.items, data.list.id);
 			syncOutbox();
 		});
 		const stopOnline = listenOutboxFlush(syncOutbox);
@@ -679,7 +792,7 @@
 
 	{#if !connected}
 		<p class="banner offline" transition:slide={{ duration: 150 }}>
-			Brak połączenia — odhaczanie i usuwanie zapiszą się na telefonie.
+			Brak połączenia — zmiany zapiszą się na telefonie.
 		</p>
 	{/if}
 
@@ -828,7 +941,12 @@
 	ondata={() => {
 		dataOpen = true;
 	}}
+	onmember={() => {
+		memberOpen = true;
+	}}
+	memberName={member.name}
 />
+<MemberSheet bind:open={memberOpen} />
 <DataSheet
 	bind:open={dataOpen}
 	onimported={() => goto('/', { replaceState: true, invalidateAll: true })}

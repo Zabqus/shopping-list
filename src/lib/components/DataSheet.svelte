@@ -186,6 +186,9 @@
 							{#if formatQty(p)}
 								<span class="qty">{formatQty(p)}</span>
 							{/if}
+							{#if p.purchased_by}
+								<span class="qty">{p.purchased_by}</span>
+							{/if}
 						</span>
 						<span class="when">{formatWhen(p.purchased_at)}</span>
 					</li>

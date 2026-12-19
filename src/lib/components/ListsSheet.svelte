@@ -9,7 +9,9 @@
 		onselect,
 		oncreate,
 		onedit,
-		ondata
+		ondata,
+		onmember,
+		memberName
 	}: {
 		open?: boolean;
 		lists: ShoppingList[];
@@ -18,6 +20,8 @@
 		oncreate: () => void;
 		onedit: (list: ShoppingList) => void;
 		ondata: () => void;
+		onmember: () => void;
+		memberName: string | null;
 	} = $props();
 
 	const count = (n: number | undefined) =>
@@ -47,6 +51,17 @@
 
 	<button type="button" class="new" onclick={oncreate}>
 		<span aria-hidden="true">＋</span> Nowa lista
+	</button>
+
+	<button
+		type="button"
+		class="data"
+		onclick={() => {
+			open = false;
+			onmember();
+		}}
+	>
+		{memberName ? `Jesteś: ${memberName}` : 'Wybierz imię'}
 	</button>
 
 	<button

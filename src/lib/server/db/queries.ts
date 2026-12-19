@@ -4,6 +4,7 @@ import type {
 	DataExport,
 	Item,
 	ItemPatch,
+	Member,
 	Product,
 	Purchase,
 	PurchaseStat,
@@ -11,6 +12,7 @@ import type {
 	Suggestion
 } from '#lib/types.js';
 import { parseItem } from '#lib/parse.js';
+import { normalizeMemberName } from '#lib/member.js';
 import { guessCategoryName } from '../categories.js';
 import { getDb } from './index.js';
 
@@ -26,6 +28,8 @@ const toItem = (row: Row): Item => ({
 	category_id: (row.category_id as number | null) ?? null,
 	checked: Boolean(row.checked),
 	checked_at: (row.checked_at as string | null) ?? null,
+	added_by: (row.added_by as string | null) ?? null,
+	checked_by: (row.checked_by as string | null) ?? null,
 	position: row.position as number,
 	created_at: row.created_at as string,
 	updated_at: row.updated_at as string
@@ -38,14 +42,33 @@ const toPurchase = (row: Row): Purchase => ({
 	quantity: (row.quantity as number | null) ?? null,
 	unit: (row.unit as string | null) ?? null,
 	category_id: (row.category_id as number | null) ?? null,
-	purchased_at: row.purchased_at as string
+	purchased_at: row.purchased_at as string,
+	purchased_by: (row.purchased_by as string | null) ?? null
 });
+
+/** Zapamiętuje imię domownika (do wyboru na innych urządzeniach). */
+export function rememberMember(name: string | null): void {
+	const n = normalizeMemberName(name);
+	if (!n) return;
+	getDb()
+		.prepare(
+			`INSERT INTO members (name) VALUES (?)
+			 ON CONFLICT (name) DO UPDATE SET last_seen_at = datetime('now')`
+		)
+		.run(n);
+}
+
+export function getMembers(): Member[] {
+	return getDb()
+		.prepare('SELECT name, last_seen_at FROM members ORDER BY last_seen_at DESC, name COLLATE NOCASE')
+		.all() as unknown as Member[];
+}
 
 /** Zapisuje zakupy dla odhaczonych produktów (wywołane przy czyszczeniu koszyka). */
 function recordPurchases(items: Item[]): void {
 	const stmt = getDb().prepare(
-		`INSERT INTO purchases (list_id, name, quantity, unit, category_id, purchased_at)
-		 VALUES (?, ?, ?, ?, ?, ?)`
+		`INSERT INTO purchases (list_id, name, quantity, unit, category_id, purchased_at, purchased_by)
+		 VALUES (?, ?, ?, ?, ?, ?, ?)`
 	);
 	for (const item of items) {
 		if (!item.checked) continue;
@@ -55,7 +78,8 @@ function recordPurchases(items: Item[]): void {
 			item.quantity,
 			item.unit,
 			item.category_id,
-			item.checked_at ?? new Date().toISOString()
+			item.checked_at ?? new Date().toISOString(),
+			item.checked_by
 		);
 	}
 }
@@ -246,15 +270,21 @@ export function getItem(id: number): Item | undefined {
  * - odhaczony → wraca na listę z nową ilością,
  * - nieodhaczony → ilości się sumują (gdy jednostki pasują), bez duplikatu.
  */
-export function addItemFromText(listId: number, text: string): { item: Item; created: boolean } | null {
+export function addItemFromText(
+	listId: number,
+	text: string,
+	who: string | null = null
+): { item: Item; created: boolean } | null {
 	const parsed = parseItem(text);
 	const name = capitalize(parsed.name.trim());
 	if (!name) return null;
+	const member = normalizeMemberName(who);
 
 	return transaction(() => {
 		const db = getDb();
 		const categoryId = resolveCategory(name);
 		rememberProduct(name, categoryId);
+		rememberMember(member);
 
 		const existing = db
 			.prepare('SELECT * FROM items WHERE list_id = ? AND name = ? COLLATE NOCASE ORDER BY checked LIMIT 1')
@@ -270,10 +300,13 @@ export function addItemFromText(listId: number, text: string): { item: Item; cre
 				quantity = item.quantity;
 				unit = item.unit;
 			}
+			// Przywrócenie z koszyka = ktoś znowu dopisuje produkt na listę.
+			const addedBy = item.checked && member ? member : item.added_by;
 			db.prepare(
-				`UPDATE items SET quantity = ?, unit = ?, checked = 0, checked_at = NULL, updated_at = datetime('now')
+				`UPDATE items SET quantity = ?, unit = ?, checked = 0, checked_at = NULL, checked_by = NULL,
+					added_by = ?, updated_at = datetime('now')
 				 WHERE id = ?`
-			).run(quantity, unit, item.id);
+			).run(quantity, unit, addedBy, item.id);
 			return { item: getItem(item.id)!, created: false };
 		}
 
@@ -281,27 +314,32 @@ export function addItemFromText(listId: number, text: string): { item: Item; cre
 			.prepare('SELECT COALESCE(MAX(position), -1) + 1 AS next FROM items WHERE list_id = ?')
 			.get(listId) as { next: number };
 		const { lastInsertRowid } = db
-			.prepare('INSERT INTO items (list_id, name, quantity, unit, category_id, position) VALUES (?, ?, ?, ?, ?, ?)')
-			.run(listId, name, parsed.quantity, parsed.unit, categoryId, next);
+			.prepare(
+				'INSERT INTO items (list_id, name, quantity, unit, category_id, position, added_by) VALUES (?, ?, ?, ?, ?, ?, ?)'
+			)
+			.run(listId, name, parsed.quantity, parsed.unit, categoryId, next, member);
 		return { item: getItem(Number(lastInsertRowid))!, created: true };
 	});
 }
 
-export function updateItem(id: number, patch: ItemPatch): Item | undefined {
+export function updateItem(id: number, patch: ItemPatch, who: string | null = null): Item | undefined {
 	const item = getItem(id);
 	if (!item) return undefined;
 
+	const member = normalizeMemberName(who);
 	const next = { ...item, ...patch };
 	if (patch.name !== undefined) next.name = capitalize(patch.name.trim()) || item.name;
 	if (patch.checked !== undefined && patch.checked !== item.checked) {
 		next.checked_at = patch.checked ? new Date().toISOString() : null;
+		next.checked_by = patch.checked ? member : null;
 	}
 
 	return transaction(() => {
+		rememberMember(member);
 		getDb()
 			.prepare(
 				`UPDATE items SET name = ?, quantity = ?, unit = ?, note = ?, category_id = ?,
-					checked = ?, checked_at = ?, updated_at = datetime('now')
+					checked = ?, checked_at = ?, checked_by = ?, updated_at = datetime('now')
 				 WHERE id = ?`
 			)
 			.run(
@@ -312,6 +350,7 @@ export function updateItem(id: number, patch: ItemPatch): Item | undefined {
 				next.category_id,
 				next.checked ? 1 : 0,
 				next.checked_at,
+				next.checked_by,
 				id
 			);
 
@@ -392,8 +431,9 @@ export function restoreItems(listId: number, items: Item[]): Item[] {
 		undoPurchases(items);
 		const insert = getDb().prepare(
 			`INSERT OR REPLACE INTO items
-				(id, list_id, name, quantity, unit, note, category_id, checked, checked_at, position, created_at, updated_at)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))`
+				(id, list_id, name, quantity, unit, note, category_id, checked, checked_at, added_by, checked_by,
+				 position, created_at, updated_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))`
 		);
 		for (const item of items) {
 			insert.run(
@@ -406,6 +446,8 @@ export function restoreItems(listId: number, items: Item[]): Item[] {
 				item.category_id,
 				item.checked ? 1 : 0,
 				item.checked_at,
+				item.added_by ?? null,
+				item.checked_by ?? null,
 				item.position,
 				item.created_at
 			);
@@ -481,6 +523,7 @@ export function exportAll(): DataExport {
 	const purchases = (db.prepare('SELECT * FROM purchases ORDER BY purchased_at, id').all() as Row[]).map(
 		toPurchase
 	);
+	const members = getMembers();
 
 	return {
 		version: 1,
@@ -489,7 +532,8 @@ export function exportAll(): DataExport {
 		categories,
 		items,
 		products,
-		purchases
+		purchases,
+		members
 	};
 }
 
@@ -574,6 +618,8 @@ export function importAll(raw: unknown): { lists: number; items: number; purchas
 			category_id: optInt(o.category_id),
 			checked: Boolean(o.checked),
 			checked_at: optText(o.checked_at),
+			added_by: normalizeMemberName(o.added_by),
+			checked_by: normalizeMemberName(o.checked_by),
 			position: reqInt(o.position, 'position'),
 			created_at: optText(o.created_at) ?? new Date().toISOString(),
 			updated_at: optText(o.updated_at) ?? new Date().toISOString()
@@ -597,8 +643,15 @@ export function importAll(raw: unknown): { lists: number; items: number; purchas
 			quantity: optNumber(o.quantity),
 			unit: optText(o.unit)?.slice(0, 20) ?? null,
 			category_id: optInt(o.category_id),
-			purchased_at: reqText(o.purchased_at, 'purchased_at')
+			purchased_at: reqText(o.purchased_at, 'purchased_at'),
+			purchased_by: normalizeMemberName(o.purchased_by)
 		};
+	});
+	const members = asArray(data.members ?? [], 'members').flatMap((row, i) => {
+		const o = asObject(row, `members[${i}]`);
+		const name = normalizeMemberName(o.name);
+		if (!name) return [];
+		return [{ name, last_seen_at: optText(o.last_seen_at) ?? new Date().toISOString() }];
 	});
 
 	if (lists.length === 0) throw new Error('Eksport musi zawierać przynajmniej jedną listę');
@@ -614,6 +667,7 @@ export function importAll(raw: unknown): { lists: number; items: number; purchas
 		db.exec('DELETE FROM products');
 		db.exec('DELETE FROM lists');
 		db.exec('DELETE FROM categories');
+		db.exec('DELETE FROM members');
 
 		const insCat = db.prepare('INSERT INTO categories (id, name, icon, position) VALUES (?, ?, ?, ?)');
 		for (const c of categories) insCat.run(c.id, c.name, c.icon, c.position);
@@ -630,8 +684,9 @@ export function importAll(raw: unknown): { lists: number; items: number; purchas
 
 		const insItem = db.prepare(
 			`INSERT INTO items
-				(id, list_id, name, quantity, unit, note, category_id, checked, checked_at, position, created_at, updated_at)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+				(id, list_id, name, quantity, unit, note, category_id, checked, checked_at, added_by, checked_by,
+				 position, created_at, updated_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 		);
 		for (const item of items) {
 			insItem.run(
@@ -644,6 +699,8 @@ export function importAll(raw: unknown): { lists: number; items: number; purchas
 				item.category_id,
 				item.checked ? 1 : 0,
 				item.checked_at,
+				item.added_by,
+				item.checked_by,
 				item.position,
 				item.created_at,
 				item.updated_at
@@ -651,12 +708,37 @@ export function importAll(raw: unknown): { lists: number; items: number; purchas
 		}
 
 		const insPurchase = db.prepare(
-			`INSERT INTO purchases (id, list_id, name, quantity, unit, category_id, purchased_at)
-			 VALUES (?, ?, ?, ?, ?, ?, ?)`
+			`INSERT INTO purchases (id, list_id, name, quantity, unit, category_id, purchased_at, purchased_by)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
 		);
 		for (const p of purchases) {
-			insPurchase.run(p.id, p.list_id, p.name, p.quantity, p.unit, p.category_id, p.purchased_at);
+			insPurchase.run(
+				p.id,
+				p.list_id,
+				p.name,
+				p.quantity,
+				p.unit,
+				p.category_id,
+				p.purchased_at,
+				p.purchased_by
+			);
 		}
+
+		const insMember = db.prepare('INSERT INTO members (name, last_seen_at) VALUES (?, ?)');
+		const seen = new Set<string>();
+		const addMember = (name: string | null, last: string) => {
+			if (!name) return;
+			const key = name.toLocaleLowerCase('pl');
+			if (seen.has(key)) return;
+			seen.add(key);
+			insMember.run(name, last);
+		};
+		for (const m of members) addMember(m.name, m.last_seen_at);
+		for (const item of items) {
+			addMember(item.added_by, item.updated_at);
+			addMember(item.checked_by, item.checked_at ?? item.updated_at);
+		}
+		for (const p of purchases) addMember(p.purchased_by, p.purchased_at);
 
 		// Przywróć sekwencje AUTOINCREMENT po ręcznym wstawianiu id.
 		for (const table of ['lists', 'categories', 'items', 'purchases'] as const) {

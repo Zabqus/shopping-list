@@ -1,7 +1,7 @@
 import { error, json } from '@sveltejs/kit';
 import { deleteItem, getCategories, getItem, updateItem } from '#lib/server/db/queries.js';
 import { broadcast } from '#lib/server/events.js';
-import { clientId, itemPatch, parseId, readJson } from '#lib/server/http.js';
+import { clientId, itemPatch, memberName, parseId, readJson } from '#lib/server/http.js';
 import type { RequestHandler } from './$types';
 
 export const GET: RequestHandler = ({ params }) => {
@@ -19,7 +19,7 @@ export const PATCH: RequestHandler = async ({ params, request }) => {
 		error(400, 'Nie ma takiej kategorii');
 	}
 
-	const item = updateItem(id, patch);
+	const item = updateItem(id, patch, memberName(request));
 	if (!item) error(404, 'Nie ma takiego produktu');
 	broadcast({ type: 'item', action: 'updated', listId: item.list_id, itemId: id, source: clientId(request) });
 	return json(item);

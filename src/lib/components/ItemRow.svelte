@@ -15,6 +15,15 @@
 	} = $props();
 
 	const quantity = $derived(formatQuantity(item.quantity, item.unit));
+	const who = $derived.by(() => {
+		if (item.checked) {
+			if (item.added_by && item.checked_by && item.added_by !== item.checked_by) {
+				return `${item.added_by} · ${item.checked_by}`;
+			}
+			return item.checked_by ?? item.added_by;
+		}
+		return item.added_by;
+	});
 
 	// ───── Gesty: przesunięcie w prawo = odhacz, w lewo = usuń, przytrzymanie = edycja ─────
 	const THRESHOLD = 88;
@@ -137,7 +146,7 @@
 		class:leaving
 		style:transform="translateX({dx}px)"
 		aria-pressed={item.checked}
-		aria-label="{item.name}{quantity ? `, ${quantity}` : ''}{item.checked ? ', w koszyku' : ''}"
+		aria-label="{item.name}{quantity ? `, ${quantity}` : ''}{who ? `, ${who}` : ''}{item.checked ? ', w koszyku' : ''}"
 		{onclick}
 		{onpointerdown}
 		{onpointermove}
@@ -154,6 +163,7 @@
 		<span class="text">
 			<span class="name">{item.name}</span>
 			{#if item.note}<span class="note">{item.note}</span>{/if}
+			{#if who}<span class="who">{who}</span>{/if}
 		</span>
 		{#if quantity}<span class="qty">{quantity}</span>{/if}
 	</button>
@@ -304,6 +314,13 @@
 	.note {
 		font-size: 0.85rem;
 		color: var(--text-muted);
+	}
+
+	.who {
+		font-size: 0.75rem;
+		font-weight: 650;
+		color: var(--text-muted);
+		letter-spacing: 0.01em;
 	}
 
 	.qty {

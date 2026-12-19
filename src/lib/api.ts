@@ -6,8 +6,10 @@ import type {
 	Purchase,
 	PurchaseStat,
 	ShoppingList,
-	Suggestion
+	Suggestion,
+	Member
 } from '#lib/types.js';
+import { member } from '#lib/member.svelte.js';
 
 /**
  * Id tej karty przeglądarki — wysyłany w X-Client-Id, wraca w zdarzeniach SSE,
@@ -38,7 +40,8 @@ async function request<T>(method: string, url: string, body?: unknown): Promise<
 				// bez Content-Type, gdy Origin nie zgadza się z ORIGIN serwera (np. za nginx).
 				// JSON jest bezpieczny: obca strona nie wyśle go bez zgody CORS.
 				'content-type': 'application/json',
-				accept: 'application/json'
+				accept: 'application/json',
+				...(member.name ? { 'x-member-name': encodeURIComponent(member.name) } : {})
 			},
 			body: body !== undefined ? JSON.stringify(body) : undefined
 		});
@@ -88,5 +91,8 @@ export const api = {
 	exportData: () => request<DataExport>('GET', '/api/export'),
 	importData: (data: DataExport) =>
 		request<{ lists: number; items: number; purchases: number }>('POST', '/api/import', data),
-	history: () => request<{ purchases: Purchase[]; stats: PurchaseStat[] }>('GET', '/api/history')
+	history: () => request<{ purchases: Purchase[]; stats: PurchaseStat[] }>('GET', '/api/history'),
+
+	members: () => request<Member[]>('GET', '/api/members'),
+	rememberMember: (name: string) => request<Member[]>('POST', '/api/members', { name })
 };

@@ -80,6 +80,17 @@
 	<form onsubmit={save}>
 		<input class="name" bind:value={name} maxlength="200" aria-label="Nazwa" autocomplete="off" />
 
+		{#if item && (item.added_by || (item.checked && item.checked_by))}
+			<p class="who">
+				{#if item.added_by}{item.added_by}{/if}
+				{#if item.added_by && item.checked && item.checked_by && item.checked_by !== item.added_by}
+					· {item.checked_by}
+				{:else if item.checked && item.checked_by && !item.added_by}
+					{item.checked_by}
+				{/if}
+			</p>
+		{/if}
+
 		<div class="field">
 			<span class="label">Ilość</span>
 			<div class="stepper">
@@ -166,6 +177,12 @@
 	.name {
 		font-size: 1.15rem;
 		font-weight: 650;
+	}
+
+	.who {
+		margin: -0.4rem 0 0;
+		font-size: 0.85rem;
+		color: var(--text-muted);
 	}
 
 	.field {
